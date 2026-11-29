@@ -126,7 +126,7 @@ impl GovernanceUseCase {
             .map(|c| format_capability_text(actor, c))
             .collect();
         let embeddings = self.embedding_service.generate_embeddings(texts).await?;
-        for (cap, vec) in caps.iter().zip(embeddings.into_iter()) {
+        for (cap, vec) in caps.iter().zip(embeddings) {
             self.capability_store
                 .upsert_capability(actor, cap, vec)
                 .await?;
