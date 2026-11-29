@@ -10,14 +10,17 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use axum::response::IntoResponse;
 use axum::Json;
 use mnemosyne::application::use_cases::auth::AuthUseCase;
+use mnemosyne::application::use_cases::governance::GovernanceUseCase;
 use mnemosyne::application::use_cases::indexing::IndexingUseCase;
 use mnemosyne::application::use_cases::retrieval::RetrievalUseCase;
 use mnemosyne::infrastructure::embedding::tei::TEIService;
 use mnemosyne::infrastructure::repositories::file_scanner::LocalFileScanner;
 use mnemosyne::infrastructure::repositories::postgres_account::PostgresAccountRepository;
+use mnemosyne::infrastructure::repositories::postgres_governance::PostgresGovernanceRepository;
 use mnemosyne::infrastructure::repositories::qdrant::QdrantVectorStore;
 use mnemosyne::interfaces::http::auth_handlers::login_handler;
 use mnemosyne::interfaces::http::file_handlers::{get_document_by_path_handler, get_file_handler};
+use mnemosyne::interfaces::http::governance_handlers::governance_routes;
 use mnemosyne::interfaces::http::pipeline_handlers::{
     get_run_handler, indexing_stats_handler, list_runs_handler, retry_run_handler,
 };
@@ -178,10 +181,18 @@ async fn main() -> anyhow::Result<()> {
         tei_service.clone(),
     ));
 
+    let governance_repo = Arc::new(PostgresGovernanceRepository::new(pool.clone()));
+    let governance_use_case = Arc::new(GovernanceUseCase::new(
+        governance_repo,
+        vector_store.clone(),
+        embedding_service.clone(),
+    ));
+
     let state = AppState {
         auth_use_case,
         retrieval_use_case,
         indexing_use_case: indexing_use_case.clone(),
+        governance_use_case,
         pipeline_repo: account_repo.clone(),
         collection_name: args.collection_name.clone(),
         db_pool: pool.clone(),
@@ -211,6 +222,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/documents/by-path",
             axum::routing::get(get_document_by_path_handler),
         )
+        .merge(governance_routes())
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

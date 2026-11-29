@@ -1,5 +1,6 @@
 use crate::domain::entities::{DocumentChunk, DocumentMetadata};
-use crate::domain::ports::VectorStore;
+use crate::domain::governance::{CapabilitySearchResult, FunctionalCapability, OperationalActor};
+use crate::domain::ports::{CapabilityVectorStore, VectorStore};
 use anyhow::Result;
 use async_trait::async_trait;
 use qdrant_client::qdrant::{
@@ -234,5 +235,129 @@ impl VectorStore for QdrantVectorStore {
             "segments_count": info.segments_count,
             "status": status_str,
         }))
+    }
+}
+
+pub const AGENT_CAPABILITIES_COLLECTION: &str = "agent_capabilities";
+pub const DEFAULT_CAPABILITY_VECTOR_SIZE: u64 = 384;
+
+pub fn capability_point_id(actor_id: i64, capability_name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(format!("cap:{}:{}", actor_id, capability_name).as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+#[async_trait]
+impl CapabilityVectorStore for QdrantVectorStore {
+    async fn upsert_capability(
+        &self,
+        actor: &OperationalActor,
+        capability: &FunctionalCapability,
+        vector: Vec<f32>,
+    ) -> Result<()> {
+        let vector_size = if vector.is_empty() {
+            DEFAULT_CAPABILITY_VECTOR_SIZE
+        } else {
+            vector.len() as u64
+        };
+        self.ensure_collection(AGENT_CAPABILITIES_COLLECTION, vector_size)
+            .await?;
+
+        let mut payload: HashMap<String, QdrantValue> = HashMap::new();
+        payload.insert("actor_id".to_string(), actor.id.into());
+        payload.insert("actor_name".to_string(), actor.name.clone().into());
+        payload.insert("actor_type".to_string(), actor.actor_type.clone().into());
+        payload.insert(
+            "capability_name".to_string(),
+            capability.capability_name.clone().into(),
+        );
+        let desc = capability.description.clone().unwrap_or_default();
+        payload.insert("description".to_string(), desc.clone().into());
+        payload.insert(
+            "content".to_string(),
+            format!("{}: {} - {}", actor.name, capability.capability_name, desc).into(),
+        );
+        payload.insert(
+            "parameters_json".to_string(),
+            capability.parameters.to_string().into(),
+        );
+
+        let point = PointStruct::new(
+            capability_point_id(actor.id, &capability.capability_name),
+            vector,
+            payload,
+        );
+
+        self.client
+            .upsert_points(UpsertPointsBuilder::new(
+                AGENT_CAPABILITIES_COLLECTION,
+                vec![point],
+            ))
+            .await?;
+
+        Ok(())
+    }
+
+    async fn search_capabilities(
+        &self,
+        query_vector: Vec<f32>,
+        limit: usize,
+    ) -> Result<Vec<CapabilitySearchResult>> {
+        let vector_size = if query_vector.is_empty() {
+            DEFAULT_CAPABILITY_VECTOR_SIZE
+        } else {
+            query_vector.len() as u64
+        };
+        self.ensure_collection(AGENT_CAPABILITIES_COLLECTION, vector_size)
+            .await?;
+
+        let request = QueryPointsBuilder::new(AGENT_CAPABILITIES_COLLECTION)
+            .query(query_vector)
+            .limit(limit as u64)
+            .with_payload(true)
+            .build();
+
+        let search_result = self.client.query(request).await?;
+        let mut results = Vec::with_capacity(search_result.result.len());
+
+        for point in search_result.result {
+            let payload = point.payload;
+            let params_str = get_str(&payload, "parameters_json");
+            let parameters = serde_json::from_str(&params_str)
+                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+
+            results.push(CapabilitySearchResult {
+                actor_id: get_i64(&payload, "actor_id"),
+                actor_name: get_str(&payload, "actor_name"),
+                capability_name: get_str(&payload, "capability_name"),
+                description: get_optional_str(&payload, "description").filter(|s| !s.is_empty()),
+                parameters,
+                score: point.score,
+            });
+        }
+
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_capability_point_id_deterministic() {
+        let id1 = capability_point_id(1, "semantic_search");
+        let id2 = capability_point_id(1, "semantic_search");
+        let id3 = capability_point_id(2, "semantic_search");
+
+        assert_eq!(id1, id2);
+        assert_ne!(id1, id3);
+        assert!(uuid::Uuid::parse_str(&id1).is_ok());
+        assert_eq!(AGENT_CAPABILITIES_COLLECTION, "agent_capabilities");
+        assert_eq!(DEFAULT_CAPABILITY_VECTOR_SIZE, 384);
     }
 }

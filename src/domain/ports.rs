@@ -1,4 +1,8 @@
 use crate::domain::entities::{AuditLog, Document, DocumentChunk, PipelineRun, User};
+use crate::domain::governance::{
+    BusinessRule, CapabilitySearchResult, CreateDecisionRequest, CreateRuleRequest,
+    EvolutionDecision, FunctionalCapability, OperationalActor, UpsertActorRequest,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -74,4 +78,38 @@ pub trait PipelineRepository: Send + Sync {
 #[async_trait]
 pub trait LLMService: Send + Sync {
     async fn generate_text(&self, system_prompt: &str, user_prompt: &str) -> Result<String>;
+}
+
+#[async_trait]
+pub trait GovernanceRepository: Send + Sync {
+    async fn upsert_actor(&self, req: UpsertActorRequest) -> Result<OperationalActor>;
+    async fn list_actors(
+        &self,
+        status: Option<String>,
+        actor_type: Option<String>,
+    ) -> Result<Vec<OperationalActor>>;
+    async fn get_actor(&self, id: i64) -> Result<Option<OperationalActor>>;
+    async fn create_rule(&self, req: CreateRuleRequest) -> Result<BusinessRule>;
+    async fn list_capabilities(&self, actor_id: Option<i64>) -> Result<Vec<FunctionalCapability>>;
+    async fn create_decision(&self, req: CreateDecisionRequest) -> Result<EvolutionDecision>;
+    async fn list_decisions(
+        &self,
+        actor_id: Option<i64>,
+        wave: Option<String>,
+    ) -> Result<Vec<EvolutionDecision>>;
+}
+
+#[async_trait]
+pub trait CapabilityVectorStore: Send + Sync {
+    async fn upsert_capability(
+        &self,
+        actor: &OperationalActor,
+        capability: &FunctionalCapability,
+        vector: Vec<f32>,
+    ) -> Result<()>;
+    async fn search_capabilities(
+        &self,
+        query_vector: Vec<f32>,
+        limit: usize,
+    ) -> Result<Vec<CapabilitySearchResult>>;
 }
