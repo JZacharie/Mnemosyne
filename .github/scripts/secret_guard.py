@@ -9,7 +9,7 @@ Source de vérité : e:\git\JZacharie\scripts\secret_guard.py (copie canonique).
 Chaque repo conserve une copie identique dans .github/scripts/ pour la CI GitHub Actions.
 
 Commandes :
-  python scripts/secret_guard.py scan [--staged | --all]
+  python .github/scripts/secret_guard.py scan [--staged | --all]   (dans un repo ; copie workspace : python scripts/secret_guard.py scan)
   python scripts/secret_guard.py verify-encrypted [--require-key]
   python .github/scripts/secret_guard.py encrypt "<plaintext>"
   python .github/scripts/secret_guard.py decrypt "ENC[AES256_GCM_SIV,...]"
