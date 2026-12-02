@@ -303,4 +303,132 @@ mod tests {
         let results = uc.search_capabilities("   ", 5).await.unwrap();
         assert!(results.is_empty());
     }
+
+    #[test]
+    fn test_format_capability_text_with_and_without_description() {
+        let actor = sample_actor();
+        let mut cap = sample_capability();
+        assert_eq!(
+            format_capability_text(&actor, &cap),
+            "batou (agent): tactical_recon - Perform tactical reconnaissance"
+        );
+        cap.description = Some("   ".to_string());
+        assert_eq!(
+            format_capability_text(&actor, &cap),
+            "batou (agent): tactical_recon"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upsert_actor_succeeds_when_qdrant_sync_fails() {
+        let mut repo = MockGovernanceRepoImpl::new();
+        let mut store = MockCapabilityStoreImpl::new();
+        let mut embedder = MockEmbeddingSvcImpl::new();
+
+        let actor = sample_actor();
+        let cap = sample_capability();
+
+        repo.expect_upsert_actor()
+            .returning(move |_| Ok(actor.clone()));
+        repo.expect_list_capabilities()
+            .returning(move |_| Ok(vec![cap.clone()]));
+        embedder
+            .expect_generate_embeddings()
+            .returning(|_| Ok(vec![vec![0.1; 384]]));
+        store
+            .expect_upsert_capability()
+            .returning(|_, _, _| Err(anyhow::anyhow!("qdrant unreachable")));
+
+        let uc = GovernanceUseCase::new(Arc::new(repo), Arc::new(store), Arc::new(embedder));
+        let res = uc
+            .upsert_actor(UpsertActorRequest {
+                name: "batou".to_string(),
+                actor_type: "agent".to_string(),
+                url: None,
+                status: None,
+                version: None,
+                sensitivity_level: None,
+                capabilities: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.name, "batou");
+    }
+
+    #[tokio::test]
+    async fn test_sync_all_capabilities_skips_orphans_and_counts_synced() {
+        let mut repo = MockGovernanceRepoImpl::new();
+        let mut store = MockCapabilityStoreImpl::new();
+        let mut embedder = MockEmbeddingSvcImpl::new();
+
+        let actor = sample_actor();
+        let cap_valid = sample_capability();
+        let mut cap_orphan = sample_capability();
+        cap_orphan.id = 11;
+        cap_orphan.actor_id = 999;
+
+        repo.expect_list_actors()
+            .returning(move |_, _| Ok(vec![actor.clone()]));
+        repo.expect_list_capabilities()
+            .returning(move |_| Ok(vec![cap_valid.clone(), cap_orphan.clone()]));
+        embedder
+            .expect_generate_embeddings()
+            .times(1)
+            .returning(|_| Ok(vec![vec![0.2; 384]]));
+        store
+            .expect_upsert_capability()
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+
+        let uc = GovernanceUseCase::new(Arc::new(repo), Arc::new(store), Arc::new(embedder));
+        let synced = uc.sync_all_capabilities().await.unwrap();
+        assert_eq!(synced, 1);
+    }
+
+    #[tokio::test]
+    async fn test_create_and_list_decisions_delegates_to_repo() {
+        let mut repo = MockGovernanceRepoImpl::new();
+        let store = MockCapabilityStoreImpl::new();
+        let embedder = MockEmbeddingSvcImpl::new();
+
+        let decision = EvolutionDecision {
+            id: 42,
+            actor_id: Some(1),
+            decision_type: "routing_change".to_string(),
+            description: "Route sensitive tasks to local GPU".to_string(),
+            rationale: Some("Non-exfiltration".to_string()),
+            wave: Some("Wave 3".to_string()),
+            status: "executed".to_string(),
+            decided_by: Some("amaraki".to_string()),
+            decided_at: Utc::now(),
+        };
+        let d_clone = decision.clone();
+        let d_list = decision.clone();
+
+        repo.expect_create_decision()
+            .times(1)
+            .returning(move |_| Ok(d_clone.clone()));
+        repo.expect_list_decisions()
+            .times(1)
+            .returning(move |_, _| Ok(vec![d_list.clone()]));
+
+        let uc = GovernanceUseCase::new(Arc::new(repo), Arc::new(store), Arc::new(embedder));
+        let created = uc
+            .create_decision(CreateDecisionRequest {
+                actor_id: Some(1),
+                decision_type: "routing_change".to_string(),
+                description: "Route sensitive tasks to local GPU".to_string(),
+                rationale: Some("Non-exfiltration".to_string()),
+                wave: Some("Wave 3".to_string()),
+                status: Some("executed".to_string()),
+                decided_by: Some("amaraki".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.id, 42);
+
+        let listed = uc.list_decisions(Some(1), Some("Wave 3".to_string())).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].decision_type, "routing_change");
+    }
 }
