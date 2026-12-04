@@ -1,15 +1,18 @@
-use crate::domain::governance::{CreateDecisionRequest, CreateRuleRequest, UpsertActorRequest};
+use crate::domain::governance::{
+    CreateDecisionRequest, CreateRuleRequest, DecisionReviewRequest, DecisionTransitionError,
+    UpdateRuleRequest, UpsertActorRequest,
+};
 use crate::AppState;
 use axum::{
     extract::{Path, Query, Request, State},
     http::{header::AUTHORIZATION, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use serde::Deserialize;
-use tracing::error;
+use tracing::{error, warn};
 
 #[derive(Deserialize)]
 pub struct ActorFilterQuery {
@@ -29,6 +32,12 @@ pub struct DecisionFilterQuery {
 }
 
 #[derive(Deserialize)]
+pub struct RuleFilterQuery {
+    pub status: Option<String>,
+    pub rule_type: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct V1SearchQuery {
     pub q: Option<String>,
     #[serde(rename = "type")]
@@ -36,11 +45,37 @@ pub struct V1SearchQuery {
     pub limit: Option<usize>,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn is_production_env() -> bool {
+    ["MNEMOSYNE_ENV", "APP_ENV", "RUST_ENV", "ENVIRONMENT"]
+        .iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .any(|val| {
+            let v = val.trim().to_ascii_lowercase();
+            v == "production" || v == "prod"
+        })
+}
+
 /// Verifies `Authorization: Bearer <key>` against `expected_key`.
-/// When `expected_key` is `None` or empty (dev/test fallback), permits all requests.
-pub fn verify_bearer_token(auth_header: Option<&str>, expected_key: Option<&str>) -> bool {
-    let Some(expected) = expected_key.filter(|k| !k.is_empty()) else {
-        return true;
+/// In production (`is_production = true`), fails closed even when `expected_key` is unset or empty.
+/// In non-production dev/test mode, permits requests when `expected_key` is `None` or empty.
+pub fn verify_bearer_token_with_mode(
+    auth_header: Option<&str>,
+    expected_key: Option<&str>,
+    is_production: bool,
+) -> bool {
+    let Some(expected) = expected_key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return !is_production;
     };
 
     let Some(header_val) = auth_header else {
@@ -49,18 +84,34 @@ pub fn verify_bearer_token(auth_header: Option<&str>, expected_key: Option<&str>
 
     header_val
         .strip_prefix("Bearer ")
-        .map(|token| token.trim() == expected)
+        .map(|token| constant_time_eq(token.trim().as_bytes(), expected.as_bytes()))
         .unwrap_or(false)
+}
+
+/// Verifies `Authorization: Bearer <key>` against `expected_key`.
+/// When `expected_key` is `None` or empty (dev/test fallback), permits all requests.
+pub fn verify_bearer_token(auth_header: Option<&str>, expected_key: Option<&str>) -> bool {
+    verify_bearer_token_with_mode(auth_header, expected_key, false)
 }
 
 pub async fn amaraki_auth_middleware(req: Request, next: Next) -> Response {
     let expected_key = std::env::var("AMARAKI_API_KEY").ok();
+    let is_prod = is_production_env();
     let auth_header = req
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
 
-    if !verify_bearer_token(auth_header, expected_key.as_deref()) {
+    if !verify_bearer_token_with_mode(auth_header, expected_key.as_deref(), is_prod) {
+        if is_prod
+            && expected_key
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            warn!("amaraki_auth_middleware rejected request in production: AMARAKI_API_KEY is not configured (fail-closed)");
+        }
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Unauthorized: invalid or missing Bearer token" })),
@@ -77,13 +128,29 @@ pub fn governance_routes() -> Router<AppState> {
             "/api/v1/actors",
             post(upsert_actor_handler).get(list_actors_handler),
         )
+        .route(
+            "/api/v1/actors/by-name/{name}",
+            get(get_actor_by_name_handler),
+        )
         .route("/api/v1/actors/{id}", get(get_actor_handler))
-        .route("/api/v1/rules", post(create_rule_handler))
+        .route(
+            "/api/v1/rules",
+            post(create_rule_handler).get(list_rules_handler),
+        )
+        .route("/api/v1/rules/{id}", patch(update_rule_handler))
         .route("/api/v1/capabilities", get(list_capabilities_handler))
         .route("/api/v1/capabilities/sync", post(sync_capabilities_handler))
         .route(
             "/api/v1/decisions",
             post(create_decision_handler).get(list_decisions_handler),
+        )
+        .route(
+            "/api/v1/decisions/{id}/approve",
+            post(approve_decision_handler),
+        )
+        .route(
+            "/api/v1/decisions/{id}/reject",
+            post(reject_decision_handler),
         )
         .route("/api/v1/search", get(v1_search_handler))
         .layer(middleware::from_fn(amaraki_auth_middleware))
@@ -141,9 +208,18 @@ pub async fn list_actors_handler(
 
 pub async fn get_actor_handler(
     State(state): State<AppState>,
-    Path(id): Path<i64>,
+    Path(id_or_name): Path<String>,
 ) -> impl IntoResponse {
-    match state.governance_use_case.get_actor(id).await {
+    let res = if let Ok(id) = id_or_name.parse::<i64>() {
+        state.governance_use_case.get_actor(id).await
+    } else {
+        state
+            .governance_use_case
+            .get_actor_by_name(&id_or_name)
+            .await
+    };
+
+    match res {
         Ok(Some(actor)) => Json(actor).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -151,7 +227,25 @@ pub async fn get_actor_handler(
         )
             .into_response(),
         Err(e) => {
-            error!("Failed to get operational actor {}: {}", id, e);
+            error!("Failed to get operational actor '{}': {}", id_or_name, e);
+            internal_error(e.to_string())
+        }
+    }
+}
+
+pub async fn get_actor_by_name_handler(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    match state.governance_use_case.get_actor_by_name(&name).await {
+        Ok(Some(actor)) => Json(actor).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Actor not found" })),
+        )
+            .into_response(),
+        Err(e) => {
+            error!("Failed to get operational actor by name '{}': {}", name, e);
             internal_error(e.to_string())
         }
     }
@@ -169,6 +263,46 @@ pub async fn create_rule_handler(
         Ok(rule) => (StatusCode::CREATED, Json(rule)).into_response(),
         Err(e) => {
             error!("Failed to create business rule: {}", e);
+            internal_error(e.to_string())
+        }
+    }
+}
+
+pub async fn list_rules_handler(
+    State(state): State<AppState>,
+    Query(query): Query<RuleFilterQuery>,
+) -> impl IntoResponse {
+    match state
+        .governance_use_case
+        .list_rules(query.status, query.rule_type)
+        .await
+    {
+        Ok(rules) => Json(rules).into_response(),
+        Err(e) => {
+            error!("Failed to list business rules: {}", e);
+            internal_error(e.to_string())
+        }
+    }
+}
+
+pub async fn update_rule_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<UpdateRuleRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = payload.validate() {
+        return bad_request(e.to_string());
+    }
+
+    match state.governance_use_case.update_rule(id, payload).await {
+        Ok(Some(rule)) => Json(rule).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Rule not found" })),
+        )
+            .into_response(),
+        Err(e) => {
+            error!("Failed to update business rule {}: {}", id, e);
             internal_error(e.to_string())
         }
     }
@@ -223,6 +357,63 @@ pub async fn list_decisions_handler(
             internal_error(e.to_string())
         }
     }
+}
+
+fn handle_decision_transition_result(
+    id: i64,
+    action: &str,
+    result: anyhow::Result<
+        std::result::Result<crate::domain::governance::EvolutionDecision, DecisionTransitionError>,
+    >,
+) -> Response {
+    match result {
+        Ok(Ok(decision)) => Json(decision).into_response(),
+        Ok(Err(DecisionTransitionError::NotFound)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Decision not found" })),
+        )
+            .into_response(),
+        Ok(Err(DecisionTransitionError::InvalidState(current))) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("Decision {} cannot be {} from status '{}'", id, action, current)
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            error!("Failed to {} evolution decision {}: {}", action, id, e);
+            internal_error(e.to_string())
+        }
+    }
+}
+
+pub async fn approve_decision_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<DecisionReviewRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = payload.validate() {
+        return bad_request(e.to_string());
+    }
+
+    let res = state
+        .governance_use_case
+        .approve_decision(id, payload)
+        .await;
+    handle_decision_transition_result(id, "approved", res)
+}
+
+pub async fn reject_decision_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<DecisionReviewRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = payload.validate() {
+        return bad_request(e.to_string());
+    }
+
+    let res = state.governance_use_case.reject_decision(id, payload).await;
+    handle_decision_transition_result(id, "rejected", res)
 }
 
 pub async fn sync_capabilities_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -295,6 +486,26 @@ mod tests {
         assert!(!verify_bearer_token(
             Some("Basic secret-key-123"),
             Some("secret-key-123")
+        ));
+    }
+
+    #[test]
+    fn test_verify_bearer_token_fail_closed_in_production() {
+        assert!(!verify_bearer_token_with_mode(None, None, true));
+        assert!(!verify_bearer_token_with_mode(
+            Some("Bearer anything"),
+            Some(""),
+            true
+        ));
+        assert!(verify_bearer_token_with_mode(
+            Some("Bearer prod-secret"),
+            Some("prod-secret"),
+            true
+        ));
+        assert!(!verify_bearer_token_with_mode(
+            Some("Bearer wrong"),
+            Some("prod-secret"),
+            true
         ));
     }
 }
