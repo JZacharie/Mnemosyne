@@ -248,7 +248,11 @@ pub async fn v1_search_handler(
     let limit = query.limit.unwrap_or(5);
 
     match search_type {
-        "capabilities" => match state.governance_use_case.search_capabilities(&q, limit).await {
+        "capabilities" => match state
+            .governance_use_case
+            .search_capabilities(&q, limit)
+            .await
+        {
             Ok(results) => Json(serde_json::json!({
                 "type": "capabilities",
                 "query": q,

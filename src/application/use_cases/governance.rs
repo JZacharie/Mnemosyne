@@ -157,9 +157,15 @@ impl GovernanceUseCase {
 pub fn format_capability_text(actor: &OperationalActor, cap: &FunctionalCapability) -> String {
     match cap.description.as_deref() {
         Some(desc) if !desc.trim().is_empty() => {
-            format!("{} ({}): {} - {}", actor.name, actor.actor_type, cap.capability_name, desc)
+            format!(
+                "{} ({}): {} - {}",
+                actor.name, actor.actor_type, cap.capability_name, desc
+            )
         }
-        _ => format!("{} ({}): {}", actor.name, actor.actor_type, cap.capability_name),
+        _ => format!(
+            "{} ({}): {}",
+            actor.name, actor.actor_type, cap.capability_name
+        ),
     }
 }
 
@@ -427,7 +433,10 @@ mod tests {
             .unwrap();
         assert_eq!(created.id, 42);
 
-        let listed = uc.list_decisions(Some(1), Some("Wave 3".to_string())).await.unwrap();
+        let listed = uc
+            .list_decisions(Some(1), Some("Wave 3".to_string()))
+            .await
+            .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].decision_type, "routing_change");
     }
