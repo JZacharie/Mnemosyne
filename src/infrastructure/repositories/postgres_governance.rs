@@ -1,6 +1,7 @@
 use crate::domain::governance::{
     extract_capability_specs, BusinessRule, CreateDecisionRequest, CreateRuleRequest,
-    EvolutionDecision, FunctionalCapability, OperationalActor, UpsertActorRequest,
+    DecisionTransitionError, EvolutionDecision, FunctionalCapability, OperationalActor,
+    UpdateRuleRequest, UpsertActorRequest,
 };
 use crate::domain::ports::GovernanceRepository;
 use anyhow::Result;
@@ -170,6 +171,21 @@ impl GovernanceRepository for PostgresGovernanceRepository {
         Ok(row.map(Self::row_to_actor))
     }
 
+    async fn get_actor_by_name(&self, name: &str) -> Result<Option<OperationalActor>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, actor_type, url, status, version, sensitivity_level, capabilities, registered_at, updated_at
+            FROM operational_actors
+            WHERE name = $1
+            "#,
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(Self::row_to_actor))
+    }
+
     async fn create_rule(&self, req: CreateRuleRequest) -> Result<BusinessRule> {
         req.validate()?;
         let status = req.resolved_status().to_string();
@@ -193,6 +209,56 @@ impl GovernanceRepository for PostgresGovernanceRepository {
         .await?;
 
         Ok(Self::row_to_rule(row))
+    }
+
+    async fn list_rules(
+        &self,
+        status: Option<String>,
+        rule_type: Option<String>,
+    ) -> Result<Vec<BusinessRule>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, description, rule_type, conditions, status, issued_by, issued_at, expires_at
+            FROM business_rules
+            WHERE ($1::text IS NULL OR status = $1)
+              AND ($2::text IS NULL OR rule_type = $2)
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(status)
+        .bind(rule_type)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(Self::row_to_rule).collect())
+    }
+
+    async fn update_rule(&self, id: i64, req: UpdateRuleRequest) -> Result<Option<BusinessRule>> {
+        req.validate()?;
+        let row = sqlx::query(
+            r#"
+            UPDATE business_rules
+            SET description = COALESCE($2, description),
+                rule_type = COALESCE($3, rule_type),
+                conditions = COALESCE($4, conditions),
+                status = COALESCE($5, status),
+                issued_by = COALESCE($6, issued_by),
+                expires_at = COALESCE($7, expires_at)
+            WHERE id = $1
+            RETURNING id, name, description, rule_type, conditions, status, issued_by, issued_at, expires_at
+            "#,
+        )
+        .bind(id)
+        .bind(&req.description)
+        .bind(&req.rule_type)
+        .bind(&req.conditions)
+        .bind(&req.status)
+        .bind(&req.issued_by)
+        .bind(req.expires_at)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(Self::row_to_rule))
     }
 
     async fn list_capabilities(&self, actor_id: Option<i64>) -> Result<Vec<FunctionalCapability>> {
@@ -255,5 +321,55 @@ impl GovernanceRepository for PostgresGovernanceRepository {
         .await?;
 
         Ok(rows.into_iter().map(Self::row_to_decision).collect())
+    }
+
+    async fn get_decision(&self, id: i64) -> Result<Option<EvolutionDecision>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, decision_type, actor_id, description, rationale, wave, status, decided_at, decided_by
+            FROM evolution_decisions
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(Self::row_to_decision))
+    }
+
+    async fn transition_decision_status(
+        &self,
+        id: i64,
+        target_status: &str,
+        decided_by: &str,
+        reason: Option<String>,
+    ) -> Result<std::result::Result<EvolutionDecision, DecisionTransitionError>> {
+        let row = sqlx::query(
+            r#"
+            UPDATE evolution_decisions
+            SET status = $2,
+                decided_by = $3,
+                decided_at = now(),
+                rationale = COALESCE($4, rationale)
+            WHERE id = $1 AND status = 'pending'
+            RETURNING id, decision_type, actor_id, description, rationale, wave, status, decided_at, decided_by
+            "#,
+        )
+        .bind(id)
+        .bind(target_status)
+        .bind(decided_by)
+        .bind(reason)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(updated) = row {
+            return Ok(Ok(Self::row_to_decision(updated)));
+        }
+
+        match self.get_decision(id).await? {
+            Some(existing) => Ok(Err(DecisionTransitionError::InvalidState(existing.status))),
+            None => Ok(Err(DecisionTransitionError::NotFound)),
+        }
     }
 }

@@ -136,6 +136,30 @@ impl CreateRuleRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateRuleRequest {
+    pub description: Option<String>,
+    pub rule_type: Option<String>,
+    pub conditions: Option<Value>,
+    pub status: Option<String>,
+    pub issued_by: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl UpdateRuleRequest {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref rt) = self.rule_type {
+            if rt.trim().is_empty() {
+                bail!("rule_type cannot be empty");
+            }
+        }
+        if let Some(ref s) = self.status {
+            validate_in(s, VALID_RULE_STATUSES, "status")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionalCapability {
     pub id: i64,
     pub actor_id: i64,
@@ -238,6 +262,36 @@ impl CreateDecisionRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionReviewRequest {
+    pub decided_by: String,
+    #[serde(alias = "rationale")]
+    pub reason: Option<String>,
+}
+
+impl DecisionReviewRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.decided_by.trim().is_empty() {
+            bail!("decided_by cannot be empty");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionTransitionError {
+    NotFound,
+    InvalidState(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyEvaluation {
+    pub sensitivity_level: String,
+    pub allowed: bool,
+    pub requires_human_gate: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitySearchResult {
     pub actor_id: i64,
     pub actor_name: String,
@@ -245,6 +299,10 @@ pub struct CapabilitySearchResult {
     pub description: Option<String>,
     pub parameters: Value,
     pub score: f32,
+    pub sensitivity_level: String,
+    pub allowed: bool,
+    pub requires_human_gate: bool,
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

@@ -337,6 +337,10 @@ impl CapabilityVectorStore for QdrantVectorStore {
                 description: get_optional_str(&payload, "description").filter(|s| !s.is_empty()),
                 parameters,
                 score: point.score,
+                sensitivity_level: "medium".to_string(),
+                allowed: true,
+                requires_human_gate: false,
+                reason: None,
             });
         }
 

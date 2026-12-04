@@ -1,7 +1,8 @@
 use crate::domain::entities::{AuditLog, Document, DocumentChunk, PipelineRun, User};
 use crate::domain::governance::{
     BusinessRule, CapabilitySearchResult, CreateDecisionRequest, CreateRuleRequest,
-    EvolutionDecision, FunctionalCapability, OperationalActor, UpsertActorRequest,
+    DecisionTransitionError, EvolutionDecision, FunctionalCapability, OperationalActor,
+    UpdateRuleRequest, UpsertActorRequest,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -89,7 +90,14 @@ pub trait GovernanceRepository: Send + Sync {
         actor_type: Option<String>,
     ) -> Result<Vec<OperationalActor>>;
     async fn get_actor(&self, id: i64) -> Result<Option<OperationalActor>>;
+    async fn get_actor_by_name(&self, name: &str) -> Result<Option<OperationalActor>>;
     async fn create_rule(&self, req: CreateRuleRequest) -> Result<BusinessRule>;
+    async fn list_rules(
+        &self,
+        status: Option<String>,
+        rule_type: Option<String>,
+    ) -> Result<Vec<BusinessRule>>;
+    async fn update_rule(&self, id: i64, req: UpdateRuleRequest) -> Result<Option<BusinessRule>>;
     async fn list_capabilities(&self, actor_id: Option<i64>) -> Result<Vec<FunctionalCapability>>;
     async fn create_decision(&self, req: CreateDecisionRequest) -> Result<EvolutionDecision>;
     async fn list_decisions(
@@ -97,6 +105,14 @@ pub trait GovernanceRepository: Send + Sync {
         actor_id: Option<i64>,
         wave: Option<String>,
     ) -> Result<Vec<EvolutionDecision>>;
+    async fn get_decision(&self, id: i64) -> Result<Option<EvolutionDecision>>;
+    async fn transition_decision_status(
+        &self,
+        id: i64,
+        target_status: &str,
+        decided_by: &str,
+        reason: Option<String>,
+    ) -> Result<std::result::Result<EvolutionDecision, DecisionTransitionError>>;
 }
 
 #[async_trait]
