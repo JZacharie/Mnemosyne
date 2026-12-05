@@ -1,11 +1,14 @@
+use crate::domain::codebase::{
+    CodebaseChunk, CodebaseSearchResult, CODEBASE_CONTEXT_COLLECTION, DEFAULT_CODEBASE_VECTOR_SIZE,
+};
 use crate::domain::entities::{DocumentChunk, DocumentMetadata};
 use crate::domain::governance::{CapabilitySearchResult, FunctionalCapability, OperationalActor};
-use crate::domain::ports::{CapabilityVectorStore, VectorStore};
+use crate::domain::ports::{CapabilityVectorStore, CodebaseVectorStore, VectorStore};
 use anyhow::Result;
 use async_trait::async_trait;
 use qdrant_client::qdrant::{
-    CreateCollectionBuilder, Distance, FieldType, PointStruct, QueryPointsBuilder,
-    UpsertPointsBuilder, Value as QdrantValue, VectorParamsBuilder,
+    Condition, CreateCollectionBuilder, Distance, FieldType, Filter, PointStruct,
+    QueryPointsBuilder, UpsertPointsBuilder, Value as QdrantValue, VectorParamsBuilder,
 };
 use qdrant_client::Qdrant;
 use std::collections::HashMap;
@@ -348,6 +351,135 @@ impl CapabilityVectorStore for QdrantVectorStore {
     }
 }
 
+impl QdrantVectorStore {
+    async fn ensure_codebase_collection(&self, vector_size: u64) -> Result<()> {
+        let size = if vector_size == 0 {
+            DEFAULT_CODEBASE_VECTOR_SIZE
+        } else {
+            vector_size
+        };
+
+        let created = !self
+            .client
+            .collection_exists(CODEBASE_CONTEXT_COLLECTION)
+            .await?;
+        self.ensure_collection(CODEBASE_CONTEXT_COLLECTION, size)
+            .await?;
+
+        if created {
+            for field in ["repo", "commit_sha", "artifact_type", "path"] {
+                self.client
+                    .create_field_index(
+                        qdrant_client::qdrant::CreateFieldIndexCollectionBuilder::new(
+                            CODEBASE_CONTEXT_COLLECTION,
+                            field,
+                            FieldType::Keyword,
+                        ),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn build_codebase_filter(repo: Option<&str>, artifact_type: Option<&str>) -> Option<Filter> {
+    let mut conditions = Vec::new();
+    if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        conditions.push(Condition::matches("repo", r.to_string()));
+    }
+    if let Some(at) = artifact_type.map(str::trim).filter(|s| !s.is_empty()) {
+        conditions.push(Condition::matches("artifact_type", at.to_string()));
+    }
+    if conditions.is_empty() {
+        None
+    } else {
+        Some(Filter::must(conditions))
+    }
+}
+
+#[async_trait]
+impl CodebaseVectorStore for QdrantVectorStore {
+    async fn upsert_codebase_chunks(&self, chunks: Vec<CodebaseChunk>) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
+        let vector_size = chunks[0].embedding.len() as u64;
+        self.ensure_codebase_collection(vector_size).await?;
+
+        let mut points = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let mut payload: HashMap<String, QdrantValue> = HashMap::new();
+            payload.insert("repo".to_string(), chunk.repo.into());
+            payload.insert("commit_sha".to_string(), chunk.commit_sha.into());
+            payload.insert("path".to_string(), chunk.path.into());
+            payload.insert("artifact_type".to_string(), chunk.artifact_type.into());
+            payload.insert("chunk_index".to_string(), (chunk.chunk_index as i64).into());
+            payload.insert("content".to_string(), chunk.content.into());
+
+            if let Some(branch) = chunk.branch {
+                payload.insert("branch".to_string(), branch.into());
+            }
+            if let Some(title) = chunk.title {
+                payload.insert("title".to_string(), title.into());
+            }
+            if let Some(language) = chunk.language {
+                payload.insert("language".to_string(), language.into());
+            }
+
+            points.push(PointStruct::new(chunk.id, chunk.embedding, payload));
+        }
+
+        self.client
+            .upsert_points(UpsertPointsBuilder::new(CODEBASE_CONTEXT_COLLECTION, points).wait(true))
+            .await?;
+
+        Ok(())
+    }
+
+    async fn search_codebase(
+        &self,
+        query_vector: Vec<f32>,
+        repo: Option<String>,
+        artifact_type: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<CodebaseSearchResult>> {
+        let vector_size = query_vector.len() as u64;
+        self.ensure_codebase_collection(vector_size).await?;
+
+        let mut builder = QueryPointsBuilder::new(CODEBASE_CONTEXT_COLLECTION)
+            .query(query_vector)
+            .limit(limit as u64)
+            .with_payload(true);
+
+        if let Some(filter) = build_codebase_filter(repo.as_deref(), artifact_type.as_deref()) {
+            builder = builder.filter(filter);
+        }
+
+        let search_result = self.client.query(builder.build()).await?;
+        let mut results = Vec::with_capacity(search_result.result.len());
+
+        for point in search_result.result {
+            let payload = point.payload;
+            results.push(CodebaseSearchResult {
+                repo: get_str(&payload, "repo"),
+                commit_sha: get_str(&payload, "commit_sha"),
+                branch: get_optional_str(&payload, "branch").filter(|s| !s.is_empty()),
+                path: get_str(&payload, "path"),
+                artifact_type: get_str(&payload, "artifact_type"),
+                title: get_optional_str(&payload, "title").filter(|s| !s.is_empty()),
+                language: get_optional_str(&payload, "language").filter(|s| !s.is_empty()),
+                chunk_index: get_i64(&payload, "chunk_index").max(0) as usize,
+                content: get_str(&payload, "content"),
+                score: point.score,
+            });
+        }
+
+        Ok(results)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +495,18 @@ mod tests {
         assert!(uuid::Uuid::parse_str(&id1).is_ok());
         assert_eq!(AGENT_CAPABILITIES_COLLECTION, "agent_capabilities");
         assert_eq!(DEFAULT_CAPABILITY_VECTOR_SIZE, 384);
+    }
+
+    #[test]
+    fn test_build_codebase_filter() {
+        assert!(build_codebase_filter(None, None).is_none());
+        assert!(build_codebase_filter(Some("   "), Some("")).is_none());
+
+        let repo_only = build_codebase_filter(Some("JZacharie/Mnemosyne"), None).unwrap();
+        assert_eq!(repo_only.must.len(), 1);
+
+        let both =
+            build_codebase_filter(Some("JZacharie/Mnemosyne"), Some("graph_report")).unwrap();
+        assert_eq!(both.must.len(), 2);
     }
 }
