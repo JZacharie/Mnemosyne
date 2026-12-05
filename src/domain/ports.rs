@@ -2,6 +2,7 @@ use crate::domain::aidlc::{
     AidlcAuditEntry, AidlcUnit, AidlcWorkflow, AuditFilter, CreateAuditEntryRequest,
     CreateUnitRequest, CreateWorkflowRequest, UpdateUnitRequest, UpdateWorkflowRequest,
 };
+use crate::domain::codebase::{CodebaseChunk, CodebaseSearchResult};
 use crate::domain::entities::{AuditLog, Document, DocumentChunk, PipelineRun, User};
 use crate::domain::governance::{
     BusinessRule, CapabilitySearchResult, CreateDecisionRequest, CreateRuleRequest,
@@ -166,4 +167,16 @@ pub trait AidlcRepository: Send + Sync {
 
     async fn append_audit_entry(&self, req: CreateAuditEntryRequest) -> Result<AidlcAuditEntry>;
     async fn list_audit_entries(&self, filter: AuditFilter) -> Result<Vec<AidlcAuditEntry>>;
+}
+
+#[async_trait]
+pub trait CodebaseVectorStore: Send + Sync {
+    async fn upsert_codebase_chunks(&self, chunks: Vec<CodebaseChunk>) -> Result<()>;
+    async fn search_codebase(
+        &self,
+        query_vector: Vec<f32>,
+        repo: Option<String>,
+        artifact_type: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<CodebaseSearchResult>>;
 }

@@ -43,6 +43,8 @@ pub struct V1SearchQuery {
     #[serde(rename = "type")]
     pub search_type: Option<String>,
     pub limit: Option<usize>,
+    pub repo: Option<String>,
+    pub artifact_type: Option<String>,
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -455,8 +457,46 @@ pub async fn v1_search_handler(
                 internal_error(e.to_string())
             }
         },
+        "codebase" => {
+            if q.trim().is_empty() {
+                return bad_request("query 'q' cannot be empty for codebase search".to_string());
+            }
+            if let Some(ref at) = query.artifact_type {
+                let trimmed = at.trim();
+                if !trimmed.is_empty()
+                    && !crate::domain::codebase::VALID_ARTIFACT_TYPES.contains(&trimmed)
+                {
+                    return bad_request(format!(
+                        "Invalid artifact_type '{}': expected one of [{}]",
+                        trimmed,
+                        crate::domain::codebase::VALID_ARTIFACT_TYPES.join(", ")
+                    ));
+                }
+            }
+            let start = std::time::Instant::now();
+            match state
+                .codebase_use_case
+                .search(&q, query.repo.clone(), query.artifact_type.clone(), limit)
+                .await
+            {
+                Ok(results) => Json(serde_json::json!({
+                    "type": "codebase",
+                    "collection": crate::domain::codebase::CODEBASE_CONTEXT_COLLECTION,
+                    "query": q,
+                    "repo": query.repo,
+                    "artifact_type": query.artifact_type,
+                    "duration_ms": start.elapsed().as_millis(),
+                    "results": results
+                }))
+                .into_response(),
+                Err(e) => {
+                    error!("Failed codebase search: {}", e);
+                    internal_error(e.to_string())
+                }
+            }
+        }
         other => bad_request(format!(
-            "Unsupported search type '{}': expected 'capabilities'",
+            "Unsupported search type '{}': expected 'capabilities' or 'codebase'",
             other
         )),
     }

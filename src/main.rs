@@ -11,6 +11,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use mnemosyne::application::use_cases::aidlc::AidlcUseCase;
 use mnemosyne::application::use_cases::auth::AuthUseCase;
+use mnemosyne::application::use_cases::codebase::CodebaseUseCase;
 use mnemosyne::application::use_cases::governance::GovernanceUseCase;
 use mnemosyne::application::use_cases::indexing::IndexingUseCase;
 use mnemosyne::application::use_cases::retrieval::RetrievalUseCase;
@@ -22,6 +23,7 @@ use mnemosyne::infrastructure::repositories::postgres_governance::PostgresGovern
 use mnemosyne::infrastructure::repositories::qdrant::QdrantVectorStore;
 use mnemosyne::interfaces::http::aidlc_handlers::aidlc_routes;
 use mnemosyne::interfaces::http::auth_handlers::login_handler;
+use mnemosyne::interfaces::http::codebase_handlers::codebase_routes;
 use mnemosyne::interfaces::http::file_handlers::{get_document_by_path_handler, get_file_handler};
 use mnemosyne::interfaces::http::governance_handlers::governance_routes;
 use mnemosyne::interfaces::http::pipeline_handlers::{
@@ -194,12 +196,18 @@ async fn main() -> anyhow::Result<()> {
     let aidlc_repo = Arc::new(PostgresAidlcRepository::new(pool.clone()));
     let aidlc_use_case = Arc::new(AidlcUseCase::new(aidlc_repo));
 
+    let codebase_use_case = Arc::new(CodebaseUseCase::new(
+        vector_store.clone(),
+        embedding_service.clone(),
+    ));
+
     let state = AppState {
         auth_use_case,
         retrieval_use_case,
         indexing_use_case: indexing_use_case.clone(),
         governance_use_case,
         aidlc_use_case,
+        codebase_use_case,
         pipeline_repo: account_repo.clone(),
         collection_name: args.collection_name.clone(),
         db_pool: pool.clone(),
@@ -231,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .merge(governance_routes())
         .merge(aidlc_routes())
+        .merge(codebase_routes())
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
