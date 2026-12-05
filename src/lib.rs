@@ -12,6 +12,7 @@ pub struct AppState {
     pub retrieval_use_case: Arc<application::use_cases::retrieval::RetrievalUseCase>,
     pub indexing_use_case: Arc<application::use_cases::indexing::IndexingUseCase>,
     pub governance_use_case: Arc<application::use_cases::governance::GovernanceUseCase>,
+    pub aidlc_use_case: Arc<application::use_cases::aidlc::AidlcUseCase>,
     pub pipeline_repo: Arc<dyn domain::ports::PipelineRepository>,
     pub collection_name: String,
     pub db_pool: sqlx::PgPool,

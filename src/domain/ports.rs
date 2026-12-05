@@ -1,3 +1,7 @@
+use crate::domain::aidlc::{
+    AidlcAuditEntry, AidlcUnit, AidlcWorkflow, AuditFilter, CreateAuditEntryRequest,
+    CreateUnitRequest, CreateWorkflowRequest, UpdateUnitRequest, UpdateWorkflowRequest,
+};
 use crate::domain::entities::{AuditLog, Document, DocumentChunk, PipelineRun, User};
 use crate::domain::governance::{
     BusinessRule, CapabilitySearchResult, CreateDecisionRequest, CreateRuleRequest,
@@ -128,4 +132,38 @@ pub trait CapabilityVectorStore: Send + Sync {
         query_vector: Vec<f32>,
         limit: usize,
     ) -> Result<Vec<CapabilitySearchResult>>;
+}
+
+#[async_trait]
+pub trait AidlcRepository: Send + Sync {
+    async fn create_workflow(&self, req: CreateWorkflowRequest) -> Result<AidlcWorkflow>;
+    async fn list_workflows(
+        &self,
+        status: Option<String>,
+        current_phase: Option<String>,
+        target_repo: Option<String>,
+    ) -> Result<Vec<AidlcWorkflow>>;
+    async fn get_workflow(&self, id: i64) -> Result<Option<AidlcWorkflow>>;
+    async fn update_workflow(
+        &self,
+        id: i64,
+        req: UpdateWorkflowRequest,
+    ) -> Result<Option<AidlcWorkflow>>;
+
+    async fn create_unit(
+        &self,
+        workflow_id: i64,
+        req: CreateUnitRequest,
+    ) -> Result<Option<AidlcUnit>>;
+    async fn list_units(&self, workflow_id: i64, status: Option<String>) -> Result<Vec<AidlcUnit>>;
+    async fn get_unit(&self, workflow_id: i64, unit_id: i64) -> Result<Option<AidlcUnit>>;
+    async fn update_unit(
+        &self,
+        workflow_id: i64,
+        unit_id: i64,
+        req: UpdateUnitRequest,
+    ) -> Result<Option<AidlcUnit>>;
+
+    async fn append_audit_entry(&self, req: CreateAuditEntryRequest) -> Result<AidlcAuditEntry>;
+    async fn list_audit_entries(&self, filter: AuditFilter) -> Result<Vec<AidlcAuditEntry>>;
 }

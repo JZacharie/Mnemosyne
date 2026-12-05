@@ -1,3 +1,4 @@
+pub mod aidlc_handlers;
 pub mod auth_handlers;
 pub mod file_handlers;
 pub mod governance_handlers;
