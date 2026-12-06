@@ -2,7 +2,7 @@ use crate::domain::entities::DocumentChunk;
 use crate::domain::ports::{EmbeddingService, RerankingService, VectorStore};
 use anyhow::Result;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 pub struct RetrievalUseCase {
     vector_store: Arc<dyn VectorStore>,
@@ -46,11 +46,22 @@ impl RetrievalUseCase {
             return Ok(vec![]);
         }
 
-        // 3. Rerank results (keep top 5)
-        let reranked_results = self
+        // 3. Rerank results (keep top 5), falling back gracefully to vector search order
+        // when the reranker service is disabled or unreachable.
+        let reranked_results = match self
             .reranking_service
-            .rerank(query, initial_results, 5)
-            .await?;
+            .rerank(query, initial_results.clone(), 5)
+            .await
+        {
+            Ok(results) => results,
+            Err(e) => {
+                warn!(
+                    "Reranker unavailable ({}), falling back to top-5 vector search results",
+                    e
+                );
+                initial_results.into_iter().take(5).collect()
+            }
+        };
 
         Ok(reranked_results)
     }
@@ -223,11 +234,10 @@ mod tests {
             RetrievalUseCase::new(Arc::new(mock_vs), Arc::new(mock_es), Arc::new(mock_rs));
 
         let result = use_case.execute("query", "col").await;
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Reranker unavailable"));
+        assert!(result.is_ok());
+        let docs = result.unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].content, "doc1");
     }
 
     #[tokio::test]
