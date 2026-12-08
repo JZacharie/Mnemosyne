@@ -1,4 +1,5 @@
-import os, sys, unittest
+import io, json, os, sys, unittest
+from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import memory_benchmark as mb
 
@@ -22,6 +23,19 @@ class T(unittest.TestCase):
                           {"latency_ms": 30, "recall": 0, "tokens": 8}])
         self.assertEqual((s["recall"], s["p50_ms"], s["tokens_avg"]), (0.5, 20.0, 6.0))
         self.assertEqual(mb.summarize([])["queries"], 0)
+
+    def test_run_sends_limit_in_payload(self):
+        captured = []
+
+        def fake_urlopen(req, timeout=30):
+            captured.append(json.loads(req.data.decode()))
+            return io.BytesIO(json.dumps({"results": ["qdrant"]}).encode())
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            rows = mb.run("http://localhost:8080", [{"query": "test", "expected": ["qdrant"]}], 20)
+
+        self.assertEqual(captured, [{"query": "test", "limit": 20}])
+        self.assertEqual(rows[0]["recall"], 1.0)
 
 
 if __name__ == "__main__":
