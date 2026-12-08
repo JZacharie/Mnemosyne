@@ -57,7 +57,7 @@ def summarize(rows):
 def run(base_url, queries, k):
     rows = []
     for q in queries:
-        body = json.dumps({"query": q["query"]}).encode()
+        body = json.dumps({"query": q["query"], "limit": k}).encode()
         req = urllib.request.Request(base_url.rstrip("/") + "/api/search", body,
                                      {"Content-Type": "application/json"})
         t0 = time.perf_counter()

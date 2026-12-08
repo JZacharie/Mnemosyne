@@ -8,6 +8,8 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 pub struct QueryRequest {
     pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -29,9 +31,11 @@ pub async fn search_handler(
 ) -> impl IntoResponse {
     let start = std::time::Instant::now();
 
+    let limit = payload.limit.unwrap_or(5).clamp(1, 50);
+
     let (response, results_count) = match state
         .retrieval_use_case
-        .execute(&payload.query, &state.collection_name)
+        .execute_with_limit(&payload.query, &state.collection_name, limit)
         .await
     {
         Ok(chunks) => {

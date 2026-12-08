@@ -24,7 +24,21 @@ impl RetrievalUseCase {
     }
 
     pub async fn execute(&self, query: &str, collection_name: &str) -> Result<Vec<DocumentChunk>> {
-        info!("Retrieving documents for query: {}", query);
+        self.execute_with_limit(query, collection_name, 5).await
+    }
+
+    pub async fn execute_with_limit(
+        &self,
+        query: &str,
+        collection_name: &str,
+        limit: usize,
+    ) -> Result<Vec<DocumentChunk>> {
+        let effective_limit = limit.clamp(1, 50);
+        let candidate_limit = (effective_limit * 2).max(50);
+        info!(
+            "Retrieving documents for query: {} (limit: {})",
+            query, effective_limit
+        );
 
         // 1. Generate query embedding
         let query_embeddings = self
@@ -39,27 +53,27 @@ impl RetrievalUseCase {
         // 2. Search vector store (Hybrid Search: Vector + Full-Text)
         let initial_results = self
             .vector_store
-            .search(query, query_vector, 50, collection_name)
+            .search(query, query_vector, candidate_limit, collection_name)
             .await?;
 
         if initial_results.is_empty() {
             return Ok(vec![]);
         }
 
-        // 3. Rerank results (keep top 5), falling back gracefully to vector search order
+        // 3. Rerank results (keep top `effective_limit`), falling back gracefully to vector search order
         // when the reranker service is disabled or unreachable.
         let reranked_results = match self
             .reranking_service
-            .rerank(query, initial_results.clone(), 5)
+            .rerank(query, initial_results.clone(), effective_limit)
             .await
         {
             Ok(results) => results,
             Err(e) => {
                 warn!(
-                    "Reranker unavailable ({}), falling back to top-5 vector search results",
-                    e
+                    "Reranker unavailable ({}), falling back to top-{} vector search results",
+                    e, effective_limit
                 );
-                initial_results.into_iter().take(5).collect()
+                initial_results.into_iter().take(effective_limit).collect()
             }
         };
 
@@ -271,5 +285,39 @@ mod tests {
 
         let results = use_case.execute("query", "col").await.unwrap();
         assert_eq!(results.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_retrieval_execute_with_limit() {
+        let mut mock_vs = MockVectorStoreImpl::new();
+        let mut mock_es = MockEmbeddingServiceImpl::new();
+        let mut mock_rs = MockRerankingServiceImpl::new();
+
+        mock_es
+            .expect_generate_embeddings()
+            .returning(|_| Ok(vec![vec![0.1, 0.2]]));
+
+        mock_vs
+            .expect_search()
+            .withf(|_, _, limit, _| *limit == 50)
+            .returning(|_, _, _, _| {
+                Ok((0..25)
+                    .map(|i| make_doc(&format!("doc{i}"), 0.9 - (i as f32 * 0.01)))
+                    .collect())
+            });
+
+        mock_rs
+            .expect_rerank()
+            .withf(|_, docs, top_n| docs.len() == 25 && *top_n == 20)
+            .returning(|_, docs, top_n| Ok(docs.into_iter().take(top_n).collect()));
+
+        let use_case =
+            RetrievalUseCase::new(Arc::new(mock_vs), Arc::new(mock_es), Arc::new(mock_rs));
+
+        let results = use_case
+            .execute_with_limit("query", "col", 20)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 20);
     }
 }
