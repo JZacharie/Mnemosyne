@@ -1,3 +1,4 @@
+pub mod acl;
 pub mod aidlc;
 pub mod codebase;
 pub mod entities;

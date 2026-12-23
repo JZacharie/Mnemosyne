@@ -1,3 +1,4 @@
+use crate::domain::acl::MissionAclContext;
 use crate::domain::entities::DocumentChunk;
 use crate::domain::ports::{EmbeddingService, RerankingService, VectorStore};
 use anyhow::Result;
@@ -78,6 +79,58 @@ impl RetrievalUseCase {
         };
 
         Ok(reranked_results)
+    }
+
+    /// Executes retrieval with mandatory upstream ACL/RBAC filtering BEFORE reranking (#88).
+    pub async fn execute_with_acl(
+        &self,
+        query: &str,
+        collection_name: &str,
+        limit: usize,
+        acl: &MissionAclContext,
+    ) -> Result<Vec<DocumentChunk>> {
+        let effective_limit = limit.clamp(1, 50);
+        let candidate_limit = (effective_limit * 3).max(60);
+
+        let query_embeddings = self
+            .embedding_service
+            .generate_embeddings(vec![query.to_string()])
+            .await?;
+        let query_vector = query_embeddings
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("No embedding generated"))?;
+
+        let raw_results = self
+            .vector_store
+            .search(query, query_vector, candidate_limit, collection_name)
+            .await?;
+
+        let filtered: Vec<DocumentChunk> = raw_results
+            .into_iter()
+            .filter(|chunk| acl.permits_chunk(chunk))
+            .collect();
+
+        if filtered.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let reranked = match self
+            .reranking_service
+            .rerank(query, filtered.clone(), effective_limit)
+            .await
+        {
+            Ok(results) => results,
+            Err(e) => {
+                warn!(
+                    "Reranker unavailable ({}), falling back to top-{} ACL-filtered results",
+                    e, effective_limit
+                );
+                filtered.into_iter().take(effective_limit).collect()
+            }
+        };
+
+        Ok(reranked)
     }
 }
 
