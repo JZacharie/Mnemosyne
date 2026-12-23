@@ -26,6 +26,7 @@ use mnemosyne::interfaces::http::auth_handlers::login_handler;
 use mnemosyne::interfaces::http::codebase_handlers::codebase_routes;
 use mnemosyne::interfaces::http::file_handlers::{get_document_by_path_handler, get_file_handler};
 use mnemosyne::interfaces::http::governance_handlers::governance_routes;
+use mnemosyne::interfaces::http::memory_handlers::memory_routes;
 use mnemosyne::interfaces::http::pipeline_handlers::{
     get_run_handler, indexing_stats_handler, list_runs_handler, retry_run_handler,
 };
@@ -242,6 +243,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(aidlc_routes())
         .merge(codebase_routes())
         .merge(talent_routes())
+        .merge(memory_routes())
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
