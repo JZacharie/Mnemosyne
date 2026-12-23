@@ -30,6 +30,7 @@ use mnemosyne::interfaces::http::pipeline_handlers::{
     get_run_handler, indexing_stats_handler, list_runs_handler, retry_run_handler,
 };
 use mnemosyne::interfaces::http::query_handlers::{ollama_generate_proxy_handler, search_handler};
+use mnemosyne::interfaces::http::talent_handlers::talent_routes;
 use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Parser, Debug)]
@@ -240,6 +241,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(governance_routes())
         .merge(aidlc_routes())
         .merge(codebase_routes())
+        .merge(talent_routes())
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
