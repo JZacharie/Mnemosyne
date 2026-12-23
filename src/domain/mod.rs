@@ -3,3 +3,4 @@ pub mod codebase;
 pub mod entities;
 pub mod governance;
 pub mod ports;
+pub mod talent;
