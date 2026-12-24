@@ -362,6 +362,7 @@ Variables d'environnement (12-Factor App) — toutes surchargeables en CLI via c
 |----------|-----|--------|-------------|
 | `DATABASE_URL` | `--database-url` | **Requis** | Connexion PostgreSQL |
 | `QDRANT_URL` | `--qdrant-url` | `http://qdrant.qdrant.svc.cluster.local:6333` | URL cluster Qdrant |
+| `QDRANT_TIMEOUT_SECS` | — | `60` | Timeout client d'une requête Qdrant (secondes) |
 | `NFS_PATH` | `--paths` | `/data/nfs` | Chemins à indexer (séparés par `,`) |
 | `COLLECTION_NAME` | `--collection-name` | `mnemosyne_docs` | Nom collection Qdrant |
 | `EMBEDDING_MODEL` | `--embedding-model` | `BAAI/bge-m3` | Modèle embedding (métadonnée) |

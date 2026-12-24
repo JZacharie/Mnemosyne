@@ -36,6 +36,7 @@ Mnemosyne is configured via environment variables (12-Factor App compliant).
 | :--- | :--- | :--- |
 | `DATABASE_URL` | PostgreSQL connection string | **Required** |
 | `QDRANT_URL` | Qdrant REST/gRPC endpoint | `http://qdrant.qdrant.svc.cluster.local:6333` |
+| `QDRANT_TIMEOUT_SECS` | Client timeout for one Qdrant request (seconds) | `60` |
 | `TEI_EMBEDDER_URL` | TEI Embedding Service endpoint | `http://mnemosyne-tei-embedder` |
 | `TEI_RERANKER_URL` | TEI Reranking Service endpoint | `http://mnemosyne-tei-reranker` |
 | `NFS_PATH` | Path(s) to scan for documents (comma-separated) | `/data/nfs` |

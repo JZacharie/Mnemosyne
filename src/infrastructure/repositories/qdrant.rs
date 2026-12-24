@@ -12,8 +12,30 @@ use qdrant_client::qdrant::{
     QueryPointsBuilder, UpsertPointsBuilder, Value as QdrantValue, VectorParamsBuilder,
 };
 use qdrant_client::Qdrant;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use tokio::sync::Mutex;
 use tracing::{debug, info};
+
+/// Qdrant payload fields referenced by `build_qdrant_acl_filter`.
+/// Each one needs a keyword payload index, otherwise Qdrant has to scan the
+/// payloads of the whole collection for every ACL-filtered search.
+pub const ACL_PAYLOAD_INDEX_FIELDS: [&str; 4] =
+    ["sensitivity_level", "tenant_id", "folder_tags", "pvc_name"];
+
+/// Default timeout for a single Qdrant request. The qdrant-client default of 5s
+/// (with one automatic retry, so 10s before the caller saw an error) was too
+/// short while the collection is being optimised: cold filtered queries can
+/// take several seconds. A timeout here is only the upper bound, fast queries
+/// are unaffected.
+pub const DEFAULT_QDRANT_TIMEOUT_SECS: u64 = 60;
+
+/// Parses `QDRANT_TIMEOUT_SECS`; invalid or zero values fall back to the default.
+pub fn parse_qdrant_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_QDRANT_TIMEOUT_SECS)
+}
 
 /// Builds a strict engine-level Qdrant `Filter::must` enforcing ACL/RBAC upstream
 /// before similarity ranking (zero post-hoc filtering).
@@ -118,12 +140,21 @@ pub fn deterministic_chunk_point_id(source_path: &str, chunk_idx: usize) -> Stri
 
 pub struct QdrantVectorStore {
     client: Qdrant,
+    acl_payload_indexes_ready: Mutex<HashSet<String>>,
 }
 
 impl QdrantVectorStore {
     pub async fn new(url: &str) -> Result<Self> {
-        let client = Qdrant::from_url(url).build()?;
-        Ok(Self { client })
+        let timeout_secs =
+            parse_qdrant_timeout_secs(std::env::var("QDRANT_TIMEOUT_SECS").ok().as_deref());
+        let client = Qdrant::from_url(url)
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()?;
+        info!("Qdrant client request timeout: {}s", timeout_secs);
+        Ok(Self {
+            client,
+            acl_payload_indexes_ready: Mutex::new(HashSet::new()),
+        })
     }
 
     async fn ensure_collection(&self, collection_name: &str, vector_size: u64) -> Result<()> {
@@ -150,6 +181,47 @@ impl QdrantVectorStore {
                 )
                 .await?;
         }
+        self.ensure_acl_payload_indexes(collection_name).await?;
+        Ok(())
+    }
+
+    /// Ensures that every payload field used by the mandatory ACL filter has a
+    /// keyword index. Missing indexes make Qdrant fall back to scanning the
+    /// full collection for each search (tens of seconds on large collections).
+    ///
+    /// Runs once per collection and process; already indexed fields are skipped.
+    async fn ensure_acl_payload_indexes(&self, collection_name: &str) -> Result<()> {
+        let mut ready = self.acl_payload_indexes_ready.lock().await;
+        if ready.contains(collection_name) {
+            return Ok(());
+        }
+
+        let collection = self.client.collection_info(collection_name).await?;
+        let existing: HashSet<String> = collection
+            .result
+            .map(|info| info.payload_schema.into_keys().collect())
+            .unwrap_or_default();
+
+        for field in ACL_PAYLOAD_INDEX_FIELDS {
+            if existing.contains(field) {
+                continue;
+            }
+            self.client
+                .create_field_index(
+                    qdrant_client::qdrant::CreateFieldIndexCollectionBuilder::new(
+                        collection_name,
+                        field,
+                        FieldType::Keyword,
+                    ),
+                )
+                .await?;
+            info!(
+                "Created keyword payload index '{}' on collection '{}'",
+                field, collection_name
+            );
+        }
+
+        ready.insert(collection_name.to_string());
         Ok(())
     }
 }
@@ -593,5 +665,56 @@ mod tests {
         let both =
             build_codebase_filter(Some("JZacharie/Mnemosyne"), Some("graph_report")).unwrap();
         assert_eq!(both.must.len(), 2);
+    }
+
+    #[test]
+    fn test_acl_filter_fields_have_mandatory_payload_indexes() {
+        let acl = AclContext::from_raw_headers(
+            Some("section9"),
+            Some("m-1"),
+            Some("standard,public"),
+            Some("agent-std"),
+            Some("infra"),
+            Some("docs"),
+        )
+        .unwrap();
+        let filter = build_qdrant_acl_filter(&acl);
+
+        let filter_fields: Vec<&str> = filter
+            .must
+            .iter()
+            .filter_map(|condition| match &condition.condition_one_of {
+                Some(qdrant_client::qdrant::condition::ConditionOneOf::Field(field)) => {
+                    Some(field.key.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+
+        for field in ["sensitivity_level", "tenant_id", "folder_tags", "pvc_name"] {
+            assert!(
+                filter_fields.contains(&field),
+                "ACL filter should reference {field}"
+            );
+            assert!(
+                ACL_PAYLOAD_INDEX_FIELDS.contains(&field),
+                "{field} is used in an ACL filter but has no payload index"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_qdrant_timeout_secs_defaults_and_overrides() {
+        assert_eq!(parse_qdrant_timeout_secs(None), DEFAULT_QDRANT_TIMEOUT_SECS);
+        assert_eq!(parse_qdrant_timeout_secs(Some("120")), 120);
+        assert_eq!(parse_qdrant_timeout_secs(Some(" 45 ")), 45);
+        assert_eq!(
+            parse_qdrant_timeout_secs(Some("0")),
+            DEFAULT_QDRANT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            parse_qdrant_timeout_secs(Some("not-a-number")),
+            DEFAULT_QDRANT_TIMEOUT_SECS
+        );
     }
 }
