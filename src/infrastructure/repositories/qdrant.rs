@@ -106,6 +106,16 @@ fn get_optional_str_list(payload: &HashMap<String, QdrantValue>, key: &str) -> O
     })
 }
 
+pub fn deterministic_chunk_point_id(source_path: &str, chunk_idx: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(format!("chunk:{}:{}", source_path, chunk_idx).as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
 pub struct QdrantVectorStore {
     client: Qdrant,
 }
@@ -159,7 +169,7 @@ impl VectorStore for QdrantVectorStore {
         self.ensure_collection(collection_name, vector_size).await?;
 
         let mut points = Vec::new();
-        for chunk in chunks {
+        for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
             if chunk.embedding.is_some() {
                 let inferred_rank = infer_chunk_sensitivity(&chunk);
                 let sensitivity_level = inferred_rank.as_sql_str().to_string();
@@ -182,6 +192,7 @@ impl VectorStore for QdrantVectorStore {
                     continue;
                 };
 
+                let point_id = deterministic_chunk_point_id(&chunk.metadata.source_path, chunk_idx);
                 let mut payload: HashMap<String, QdrantValue> = HashMap::new();
                 payload.insert("content".to_string(), chunk.content.into());
                 payload.insert("source_path".to_string(), chunk.metadata.source_path.into());
@@ -215,11 +226,7 @@ impl VectorStore for QdrantVectorStore {
                     payload.insert("detected_entities".to_string(), entities.clone().into());
                 }
 
-                points.push(PointStruct::new(
-                    uuid::Uuid::new_v4().to_string(),
-                    embedding,
-                    payload,
-                ));
+                points.push(PointStruct::new(point_id, embedding, payload));
             }
         }
 
