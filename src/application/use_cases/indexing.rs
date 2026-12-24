@@ -41,33 +41,92 @@ impl IndexingUseCase {
     }
 
     pub async fn execute(&self, path: &str, collection_name: &str) -> Result<()> {
-        let resolved_path = if path == "/mnt/xpool" {
-            "/mnt/xpool/Documents"
-        } else {
-            path
-        };
-        info!("Starting indexing process for path: {}", resolved_path);
+        let resolved_path = resolve_indexing_root(path);
+        info!(
+            "Starting incremental indexing process for path: {}",
+            resolved_path
+        );
 
-        let file_paths = self.file_scanner.scan_directory(resolved_path).await?;
-        info!("Found {} files to process", file_paths.len());
+        let file_paths = self.file_scanner.scan_directory(&resolved_path).await?;
+        let total = file_paths.len();
+        info!("Found {} candidate files to evaluate", total);
+
+        let throttle_ms: u64 = std::env::var("INDEX_THROTTLE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        let max_file_bytes: u64 = std::env::var("MAX_FILE_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(52_428_800);
 
         let collection_name = collection_name.to_string();
+        let indexed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         futures::stream::iter(file_paths)
             .map(|file_path| {
                 let this = self.clone();
                 let col_name = collection_name.clone();
+                let indexed = indexed.clone();
+                let skipped = skipped.clone();
+                let failed = failed.clone();
                 async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                    let current_size = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+                    if current_size == 0 || current_size > max_file_bytes {
+                        skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+
+                    if let Ok(Some(existing)) =
+                        this.pipeline_repo.get_run_by_file_path(&file_path).await
+                    {
+                        if existing.status == "COMPLETED"
+                            && existing.file_size == current_size as i64
+                            && existing.chunks_count.unwrap_or(0) > 0
+                        {
+                            skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+
+                    if throttle_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(throttle_ms)).await;
+                    }
                     match this.process_file(&file_path, &col_name).await {
-                        Ok(_) => info!("Successfully indexed: {}", file_path),
-                        Err(e) => error!("Failed to index {}: {}", file_path, e),
+                        Ok(_) => {
+                            let n = indexed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if n.is_multiple_of(25) || n <= 5 {
+                                info!(
+                                    "Indexed {}/{} ({} skipped, {} failed): {}",
+                                    n,
+                                    total,
+                                    skipped.load(std::sync::atomic::Ordering::Relaxed),
+                                    failed.load(std::sync::atomic::Ordering::Relaxed),
+                                    file_path
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            error!("Failed to index {}: {}", file_path, e);
+                        }
                     }
                 }
             })
             .buffer_unordered(FILE_SCAN_CONCURRENCY)
             .collect::<Vec<()>>()
             .await;
+
+        info!(
+            "Incremental indexing complete for {}: indexed={}, skipped={}, failed={}, total={}",
+            resolved_path,
+            indexed.load(std::sync::atomic::Ordering::Relaxed),
+            skipped.load(std::sync::atomic::Ordering::Relaxed),
+            failed.load(std::sync::atomic::Ordering::Relaxed),
+            total
+        );
 
         Ok(())
     }
@@ -168,7 +227,14 @@ impl IndexingUseCase {
         run: &mut PipelineRun,
     ) -> Result<()> {
         let mut doc = self.extract_content(file_path, custom_text, run).await?;
-        let (doc_context, llm_meta) = self.enrich_with_llm(&doc.content).await;
+        let llm_enabled = std::env::var("ENABLE_LLM_ENRICHMENT")
+            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let (doc_context, llm_meta) = if llm_enabled {
+            self.enrich_with_llm(&doc.content).await
+        } else {
+            (String::new(), None)
+        };
         if let Some(parsed) = llm_meta {
             doc.metadata.inferred_tags = parsed.inferred_tags;
             doc.metadata.document_summary = parsed.document_summary;
@@ -287,6 +353,22 @@ impl IndexingUseCase {
         }
         Ok(embeddings)
     }
+}
+
+fn resolve_indexing_root(path: &str) -> String {
+    if path == "/mnt/xpool" {
+        for candidate in [
+            "/mnt/xpool/share/share/Documents",
+            "/mnt/xpool/share/Documents",
+            "/mnt/xpool/Documents",
+            "/mnt/xpool",
+        ] {
+            if std::path::Path::new(candidate).is_dir() {
+                return candidate.to_string();
+            }
+        }
+    }
+    path.to_string()
 }
 
 fn safe_truncate(text: &str, limit: usize) -> &str {

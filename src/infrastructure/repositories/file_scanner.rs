@@ -64,6 +64,11 @@ impl FileScanner for LocalFileScanner {
                     "licenses",
                     "test",
                     "tests",
+                    ".obsidian",
+                    "08_media",
+                    "captures",
+                    ".venv",
+                    "__pycache__",
                 ]
                 .contains(&name.as_str())
             });
@@ -72,7 +77,9 @@ impl FileScanner for LocalFileScanner {
                 if entry.file_type().is_file() {
                     if let Some(ext) = entry.path().extension() {
                         let ext_str = ext.to_string_lossy().to_lowercase();
-                        if ["pdf", "md", "txt", "log"].contains(&ext_str.as_str()) {
+                        if ["pdf", "md", "txt", "log", "csv", "json", "yaml", "yml"]
+                            .contains(&ext_str.as_str())
+                        {
                             files.push(entry.path().to_string_lossy().to_string());
                         }
                     }
@@ -93,7 +100,12 @@ impl FileScanner for LocalFileScanner {
         let file_hash = hex::encode(hasher.finalize());
 
         // 2. Load Content
-        let content = if path.extension().map(|e| e == "pdf").unwrap_or(false) {
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false);
+        let content = if is_pdf {
             extract_pdf_text(file_path).await
         } else {
             String::from_utf8_lossy(&file_bytes).to_string()
