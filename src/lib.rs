@@ -18,6 +18,9 @@ pub struct AppState {
     pub collection_name: String,
     pub db_pool: sqlx::PgPool,
     pub vector_store: Arc<dyn domain::ports::VectorStore>,
+    pub memory_audit_repo: Arc<dyn domain::ports::MemoryAuditRepository>,
+    pub graph_repo: Arc<dyn domain::ports::GraphRepository>,
+    pub cache_repo: Arc<dyn domain::ports::CacheRepository>,
     pub ollama_url: String,
     pub nfs_paths: Vec<String>,
 }

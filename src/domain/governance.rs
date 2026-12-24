@@ -1,3 +1,6 @@
+pub use crate::domain::acl::{
+    AclContext, AclError, MemoryTier, MissionAclContext, SensitivityLevel, SensitivityRank,
+};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

@@ -1,8 +1,9 @@
+use crate::domain::acl::{AclContext, MemoryTier};
 use crate::AppState;
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{extract::State, response::IntoResponse, Extension, Json};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -15,6 +16,8 @@ pub struct QueryRequest {
 #[derive(Serialize)]
 pub struct QueryResponse {
     pub results: Vec<QueryResult>,
+    pub acl_scope: String,
+    pub tenant_id: String,
 }
 
 #[derive(Serialize)]
@@ -27,15 +30,17 @@ pub struct QueryResult {
 
 pub async fn search_handler(
     State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
     Json(payload): Json<QueryRequest>,
 ) -> impl IntoResponse {
     let start = std::time::Instant::now();
 
     let limit = payload.limit.unwrap_or(5).clamp(1, 50);
+    let acl_scope = acl.acl_hash();
 
     let (response, results_count) = match state
         .retrieval_use_case
-        .execute_with_limit(&payload.query, &state.collection_name, limit)
+        .execute_with_acl(&payload.query, &state.collection_name, limit, &acl)
         .await
     {
         Ok(chunks) => {
@@ -49,7 +54,15 @@ pub async fn search_handler(
                 })
                 .collect();
             let count = results.len() as i32;
-            (Json(QueryResponse { results }).into_response(), count)
+            (
+                Json(QueryResponse {
+                    results,
+                    acl_scope,
+                    tenant_id: acl.tenant_id.clone(),
+                })
+                .into_response(),
+                count,
+            )
         }
         Err(e) => {
             error!("Search error: {}", e);
@@ -69,6 +82,19 @@ pub async fn search_handler(
         .pipeline_repo
         .log_search(Uuid::new_v4(), &payload.query, results_count, duration_ms)
         .await;
+    if let Err(err) = state
+        .memory_audit_repo
+        .log_memory_event(
+            &acl,
+            "read",
+            MemoryTier::Semantic,
+            results_count,
+            Some(duration_ms),
+        )
+        .await
+    {
+        warn!("Failed to log memory_audit_log read event: {}", err);
+    }
 
     response
 }

@@ -1,3 +1,4 @@
+use crate::domain::acl::AclContext;
 use crate::domain::entities::DocumentChunk;
 use crate::domain::ports::VectorStore;
 use anyhow::Result;
@@ -51,8 +52,10 @@ impl VectorStore for PostgresVectorStore {
         _query_vector: Vec<f32>,
         _limit: usize,
         _collection_name: &str,
+        acl: &AclContext,
     ) -> Result<Vec<DocumentChunk>> {
-        // Simple placeholder for now, as we are migrating to Qdrant for performance
+        // Placeholder: enforce RLS session check contract (no unfiltered results returned)
+        let _rls = acl.to_rls_context().map_err(|e| anyhow::anyhow!(e))?;
         Ok(vec![])
     }
 

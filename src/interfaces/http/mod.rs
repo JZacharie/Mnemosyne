@@ -1,3 +1,4 @@
+pub mod acl_middleware;
 pub mod aidlc_handlers;
 pub mod auth_handlers;
 pub mod codebase_handlers;

@@ -1,3 +1,4 @@
+use crate::domain::acl::{AclContext, MemoryTier};
 use crate::domain::aidlc::{
     AidlcAuditEntry, AidlcUnit, AidlcWorkflow, AuditFilter, CreateAuditEntryRequest,
     CreateUnitRequest, CreateWorkflowRequest, UpdateUnitRequest, UpdateWorkflowRequest,
@@ -23,9 +24,54 @@ pub trait VectorStore: Send + Sync {
         query_vector: Vec<f32>,
         limit: usize,
         collection_name: &str,
+        acl: &AclContext,
     ) -> Result<Vec<DocumentChunk>>;
     async fn health_check(&self) -> Result<()>;
     async fn get_collection_info(&self, collection_name: &str) -> Result<Value>;
+}
+
+/// Append-only audit repository writing to `memory_audit_log` (migration 008).
+#[async_trait]
+pub trait MemoryAuditRepository: Send + Sync {
+    async fn log_memory_event(
+        &self,
+        acl: &AclContext,
+        action: &str,
+        tier: MemoryTier,
+        hits_returned: i32,
+        latency_ms: Option<i32>,
+    ) -> Result<()>;
+
+    async fn log_acl_denied(
+        &self,
+        tenant_id: &str,
+        mission_id: &str,
+        agent_id: &str,
+        tier: MemoryTier,
+        reason: &str,
+    ) -> Result<()>;
+}
+
+/// Knowledge graph repository enforcing ACL pushdown directly in Memgraph Cypher queries.
+#[async_trait]
+pub trait GraphRepository: Send + Sync {
+    async fn query_context(&self, service_names: &[String], acl: &AclContext)
+        -> Result<Vec<Value>>;
+
+    async fn sync_nodes(&self, nodes: Vec<Value>, acl: &AclContext) -> Result<usize>;
+}
+
+/// Cache repository enforcing deterministic `acl_hash` key partitioning (Redis/Dragonfly).
+#[async_trait]
+pub trait CacheRepository: Send + Sync {
+    async fn get_cached(&self, query_hash: &str, acl: &AclContext) -> Result<Option<Value>>;
+    async fn set_cached(
+        &self,
+        query_hash: &str,
+        value: &Value,
+        ttl_secs: u64,
+        acl: &AclContext,
+    ) -> Result<()>;
 }
 
 #[async_trait]

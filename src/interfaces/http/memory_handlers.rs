@@ -1,5 +1,7 @@
-use crate::domain::acl::MissionAclContext;
+use crate::domain::acl::{AclContext, MemoryTier, MissionAclContext, SensitivityRank};
 use crate::domain::governance::{validate_in, VALID_SENSITIVITY_LEVELS};
+use crate::infrastructure::repositories::postgres_memory_audit::apply_rls_session;
+use crate::interfaces::http::acl_middleware::require_acl_middleware;
 use crate::interfaces::http::governance_handlers::amaraki_auth_middleware;
 use crate::AppState;
 use axum::{
@@ -8,13 +10,13 @@ use axum::{
     middleware,
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::time::Duration;
 use tracing::{error, warn};
 
 const VALID_EPISODIC_CATEGORIES: &[&str] = &["mission", "incident", "postmortem", "remediation"];
@@ -121,16 +123,37 @@ pub struct HybridRagRequest {
     pub query: String,
     #[serde(default)]
     pub limit: Option<usize>,
-    pub acl: MissionAclContext,
+    #[serde(default)]
+    pub acl: Option<MissionAclContext>,
     #[serde(default)]
     pub include_graph: bool,
     #[serde(default)]
     pub service_names: Vec<String>,
 }
 
-pub fn memory_routes() -> Router<AppState> {
+#[derive(Debug, Deserialize)]
+pub struct GraphSyncRequest {
+    pub nodes: Vec<Value>,
+}
+
+fn query_cache_hash(query: &str, limit: usize, include_graph: bool, services: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(query.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(limit.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(if include_graph { b"1" } else { b"0" });
+    hasher.update(b"|");
+    let mut sorted = services.to_vec();
+    sorted.sort();
+    hasher.update(sorted.join(",").as_bytes());
+    hex::encode(hasher.finalize())[..16].to_string()
+}
+
+pub fn memory_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/v1/rag/hybrid", post(hybrid_rag_query))
+        .route("/api/graph/sync", post(sync_graph_handler))
         .route(
             "/api/v1/memories/episodic",
             get(list_episodic_memories).post(create_episodic_memory),
@@ -143,63 +166,109 @@ pub fn memory_routes() -> Router<AppState> {
             "/api/v1/memories/org-context",
             get(list_org_context).post(upsert_org_context),
         )
+        .layer(middleware::from_fn_with_state(
+            state,
+            require_acl_middleware,
+        ))
         .layer(middleware::from_fn(amaraki_auth_middleware))
 }
 
-async fn query_memgraph_context(service_names: &[String]) -> Vec<Value> {
-    let Some(memgraph_url) = std::env::var("MEMGRAPH_HTTP_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return Vec::new();
-    };
-    if service_names.is_empty() {
-        return Vec::new();
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    match client
-        .post(format!("{}/query", memgraph_url.trim_end_matches('/')))
-        .json(&json!({
-            "cypher": "MATCH (s:Service)-[r*1..2]-(n) WHERE s.name IN $services RETURN s.name AS service, labels(n) AS labels, n.name AS related LIMIT 25",
-            "params": { "services": service_names }
-        }))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
-            .unwrap_or_default(),
-        Ok(resp) => {
-            warn!("Memgraph HTTP query returned {}", resp.status());
-            Vec::new()
+async fn sync_graph_handler(
+    State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
+    Json(req): Json<GraphSyncRequest>,
+) -> impl IntoResponse {
+    let start = std::time::Instant::now();
+    match state.graph_repo.sync_nodes(req.nodes, &acl).await {
+        Ok(synced) => {
+            let latency_ms = start.elapsed().as_millis() as i32;
+            if let Err(err) = state
+                .memory_audit_repo
+                .log_memory_event(
+                    &acl,
+                    "write",
+                    MemoryTier::Semantic,
+                    synced as i32,
+                    Some(latency_ms),
+                )
+                .await
+            {
+                warn!("Failed to audit graph sync: {}", err);
+            }
+            Json(json!({
+                "status": "ok",
+                "tenant_id": acl.tenant_id,
+                "acl_scope": acl.acl_hash(),
+                "synced_nodes": synced,
+            }))
+            .into_response()
         }
         Err(e) => {
-            warn!("Memgraph unreachable (graceful fallback): {}", e);
-            Vec::new()
+            error!("Graph sync failed: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
         }
     }
 }
 
 async fn hybrid_rag_query(
     State(state): State<AppState>,
+    Extension(header_acl): Extension<AclContext>,
     Json(req): Json<HybridRagRequest>,
 ) -> impl IntoResponse {
-    let limit = req.limit.unwrap_or(5).clamp(1, 50);
-    let allowed_levels = req.acl.max_rank().allowed_sql_levels();
-    let acl_scope = req.acl.cache_scope_hash();
+    let start = std::time::Instant::now();
+    let effective_acl = match req.acl {
+        Some(ref mission_acl) => match header_acl.narrow_with_mission(mission_acl) {
+            Ok(narrowed) => narrowed,
+            Err(err) => {
+                let reason = err.to_string();
+                let _ = state
+                    .memory_audit_repo
+                    .log_acl_denied(
+                        &header_acl.tenant_id,
+                        &header_acl.mission_id,
+                        &header_acl.actor_id,
+                        MemoryTier::Semantic,
+                        &reason,
+                    )
+                    .await;
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": reason, "action": "acl_denied" })),
+                )
+                    .into_response();
+            }
+        },
+        None => header_acl.clone(),
+    };
 
-    // 1. Vector search (Qdrant) with mandatory upstream ACL/RBAC filtering before reranking
+    let limit = req.limit.unwrap_or(5).clamp(1, 50);
+    let allowed_levels = effective_acl.allowed_sql_levels();
+    let acl_scope = effective_acl.acl_hash();
+    let qhash = query_cache_hash(&req.query, limit, req.include_graph, &req.service_names);
+
+    if let Ok(Some(cached)) = state.cache_repo.get_cached(&qhash, &effective_acl).await {
+        let latency_ms = start.elapsed().as_millis() as i32;
+        let _ = state
+            .memory_audit_repo
+            .log_memory_event(
+                &effective_acl,
+                "read",
+                MemoryTier::Semantic,
+                0,
+                Some(latency_ms),
+            )
+            .await;
+        return Json(cached).into_response();
+    }
+
+    // 1. Vector search (Qdrant) with mandatory upstream engine-level ACL Filter::must
     let vector_results = match state
         .retrieval_use_case
-        .execute_with_acl(&req.query, &state.collection_name, limit, &req.acl)
+        .execute_with_acl(&req.query, &state.collection_name, limit, &effective_acl)
         .await
     {
         Ok(chunks) => chunks
@@ -219,107 +288,168 @@ async fn hybrid_rag_query(
         }
     };
 
-    // 2. Structured SQL Enterprise Memories (ACL-filtered by sensitivity_level)
+    // 2. Structured SQL Enterprise Memories inside PostgreSQL RLS transaction
     let like_pat = format!("%{}%", req.query.trim());
-    let episodic = sqlx::query(
-        r#"
-        SELECT id, mission_id, actor_name, category, sensitivity_level, domain, title, summary,
-               root_cause, lessons_learned, tags, created_at
-        FROM episodic_memories
-        WHERE sensitivity_level = ANY($1)
-          AND (title ILIKE $2 OR summary ILIKE $2)
-        ORDER BY created_at DESC LIMIT 5
-        "#,
-    )
-    .bind(&allowed_levels)
-    .bind(&like_pat)
-    .fetch_all(&state.db_pool)
-    .await
-    .map(|rows| {
-        rows.into_iter()
-            .map(|r| EpisodicMemory {
-                id: r.get("id"),
-                mission_id: r.get("mission_id"),
-                actor_name: r.get("actor_name"),
-                category: r.get("category"),
-                sensitivity_level: r.get("sensitivity_level"),
-                domain: r.get("domain"),
-                title: r.get("title"),
-                summary: r.get("summary"),
-                root_cause: r.get("root_cause"),
-                lessons_learned: r.get("lessons_learned"),
-                tags: r.get("tags"),
-                created_at: r.get("created_at"),
-            })
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+    let mut episodic = Vec::new();
+    let mut decisions = Vec::new();
 
-    let decisions = sqlx::query(
-        r#"
-        SELECT id, adr_code, title, status, sensitivity_level, domain, context, decision,
-               consequences, affected_services, decided_by, created_at, updated_at
-        FROM architectural_decisions
-        WHERE sensitivity_level = ANY($1)
-          AND (title ILIKE $2 OR decision ILIKE $2 OR context ILIKE $2)
-        ORDER BY updated_at DESC LIMIT 5
-        "#,
-    )
-    .bind(&allowed_levels)
-    .bind(&like_pat)
-    .fetch_all(&state.db_pool)
-    .await
-    .map(|rows| {
-        rows.into_iter()
-            .map(|r| ArchitecturalDecision {
-                id: r.get("id"),
-                adr_code: r.get("adr_code"),
-                title: r.get("title"),
-                status: r.get("status"),
-                sensitivity_level: r.get("sensitivity_level"),
-                domain: r.get("domain"),
-                context: r.get("context"),
-                decision: r.get("decision"),
-                consequences: r.get("consequences"),
-                affected_services: r.get("affected_services"),
-                decided_by: r.get("decided_by"),
-                created_at: r.get("created_at"),
-                updated_at: r.get("updated_at"),
+    if let Ok(mut tx) = state.db_pool.begin().await {
+        if let Err(e) = apply_rls_session(&mut tx, &effective_acl).await {
+            warn!("Failed to apply PostgreSQL RLS session: {}", e);
+        } else {
+            episodic = sqlx::query(
+                r#"
+                SELECT id, mission_id, actor_name, category, sensitivity_level, domain, title, summary,
+                       root_cause, lessons_learned, tags, created_at
+                FROM episodic_memories
+                WHERE sensitivity_level = ANY($1)
+                  AND (title ILIKE $2 OR summary ILIKE $2)
+                ORDER BY created_at DESC LIMIT 5
+                "#,
+            )
+            .bind(&allowed_levels)
+            .bind(&like_pat)
+            .fetch_all(&mut *tx)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| EpisodicMemory {
+                        id: r.get("id"),
+                        mission_id: r.get("mission_id"),
+                        actor_name: r.get("actor_name"),
+                        category: r.get("category"),
+                        sensitivity_level: r.get("sensitivity_level"),
+                        domain: r.get("domain"),
+                        title: r.get("title"),
+                        summary: r.get("summary"),
+                        root_cause: r.get("root_cause"),
+                        lessons_learned: r.get("lessons_learned"),
+                        tags: r.get("tags"),
+                        created_at: r.get("created_at"),
+                    })
+                    .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+            .unwrap_or_default();
 
-    // 3. Knowledge Graph expansion (Memgraph, 1-2 hops)
+            decisions = sqlx::query(
+                r#"
+                SELECT id, adr_code, title, status, sensitivity_level, domain, context, decision,
+                       consequences, affected_services, decided_by, created_at, updated_at
+                FROM architectural_decisions
+                WHERE sensitivity_level = ANY($1)
+                  AND (title ILIKE $2 OR decision ILIKE $2 OR context ILIKE $2)
+                ORDER BY updated_at DESC LIMIT 5
+                "#,
+            )
+            .bind(&allowed_levels)
+            .bind(&like_pat)
+            .fetch_all(&mut *tx)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| ArchitecturalDecision {
+                        id: r.get("id"),
+                        adr_code: r.get("adr_code"),
+                        title: r.get("title"),
+                        status: r.get("status"),
+                        sensitivity_level: r.get("sensitivity_level"),
+                        domain: r.get("domain"),
+                        context: r.get("context"),
+                        decision: r.get("decision"),
+                        consequences: r.get("consequences"),
+                        affected_services: r.get("affected_services"),
+                        decided_by: r.get("decided_by"),
+                        created_at: r.get("created_at"),
+                        updated_at: r.get("updated_at"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        }
+        let _ = tx.commit().await;
+    }
+
+    // 3. Knowledge Graph expansion (Memgraph, 1-2 hops, ACL-filtered in Cypher WHERE)
     let graph_context = if req.include_graph {
-        query_memgraph_context(&req.service_names).await
+        state
+            .graph_repo
+            .query_context(&req.service_names, &effective_acl)
+            .await
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    Json(json!({
-        "mission_id": req.acl.mission_id,
+    let response_body = json!({
+        "tenant_id": effective_acl.tenant_id,
+        "mission_id": effective_acl.mission_id,
         "acl_scope": acl_scope,
-        "max_sensitivity": req.acl.max_sensitivity,
+        "max_sensitivity": effective_acl.max_sensitivity.as_sql_str(),
         "vector_results": vector_results,
         "episodic_memories": episodic,
         "architectural_decisions": decisions,
         "graph_context": graph_context,
-    }))
-    .into_response()
+    });
+
+    let total_hits =
+        (vector_results.len() + episodic.len() + decisions.len() + graph_context.len()) as i32;
+    let latency_ms = start.elapsed().as_millis() as i32;
+    let _ = state
+        .cache_repo
+        .set_cached(&qhash, &response_body, 60, &effective_acl)
+        .await;
+    if let Err(err) = state
+        .memory_audit_repo
+        .log_memory_event(
+            &effective_acl,
+            "read",
+            MemoryTier::Semantic,
+            total_hits,
+            Some(latency_ms),
+        )
+        .await
+    {
+        warn!("Failed to audit hybrid RAG query: {}", err);
+    }
+
+    Json(response_body).into_response()
 }
 
 async fn list_episodic_memories(
     State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
     Query(q): Query<MemoryFilterQuery>,
 ) -> impl IntoResponse {
-    let max_sens = q.max_sensitivity.as_deref().unwrap_or("medium");
-    let allowed = crate::domain::acl::SensitivityRank::parse(max_sens)
-        .unwrap_or(crate::domain::acl::SensitivityRank::Low)
-        .allowed_sql_levels();
+    let requested_rank = q
+        .max_sensitivity
+        .as_deref()
+        .and_then(SensitivityRank::parse)
+        .unwrap_or(acl.max_sensitivity);
+    let effective_rank = requested_rank.min(acl.max_sensitivity);
+    let allowed = effective_rank.allowed_sql_levels();
     let lim = q.limit.unwrap_or(50).clamp(1, 200);
 
-    match sqlx::query(
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Failed to begin transaction: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = apply_rls_session(&mut tx, &acl).await {
+        error!("Failed to apply RLS session: {}", e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let result = sqlx::query(
         r#"
         SELECT id, mission_id, actor_name, category, sensitivity_level, domain, title, summary,
                root_cause, lessons_learned, tags, created_at
@@ -332,9 +462,11 @@ async fn list_episodic_memories(
     .bind(&allowed)
     .bind(q.domain.as_deref())
     .bind(lim)
-    .fetch_all(&state.db_pool)
-    .await
-    {
+    .fetch_all(&mut *tx)
+    .await;
+    let _ = tx.commit().await;
+
+    match result {
         Ok(rows) => {
             let items: Vec<EpisodicMemory> = rows
                 .into_iter()
@@ -353,6 +485,10 @@ async fn list_episodic_memories(
                     created_at: r.get("created_at"),
                 })
                 .collect();
+            let _ = state
+                .memory_audit_repo
+                .log_memory_event(&acl, "read", MemoryTier::Episodic, items.len() as i32, None)
+                .await;
             Json(json!({ "episodic_memories": items, "count": items.len() })).into_response()
         }
         Err(e) => {
@@ -368,6 +504,7 @@ async fn list_episodic_memories(
 
 async fn create_episodic_memory(
     State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
     Json(req): Json<CreateEpisodicMemoryRequest>,
 ) -> impl IntoResponse {
     let category = req.category.as_deref().unwrap_or("mission");
@@ -383,11 +520,48 @@ async fn create_episodic_memory(
         )
             .into_response();
     }
+    if !acl.permits_sensitivity(sensitivity) {
+        let _ = state
+            .memory_audit_repo
+            .log_acl_denied(
+                &acl.tenant_id,
+                &acl.mission_id,
+                &acl.actor_id,
+                MemoryTier::Episodic,
+                "write sensitivity exceeds acl",
+            )
+            .await;
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Sensitivity exceeds authorized ACL", "action": "acl_denied" })),
+        )
+            .into_response();
+    }
 
     let domain = req.domain.as_deref().unwrap_or("general");
     let tags = req.tags.unwrap_or_else(|| json!([]));
 
-    match sqlx::query(
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Failed to begin transaction: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = apply_rls_session(&mut tx, &acl).await {
+        error!("Failed to apply RLS session: {}", e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let result = sqlx::query(
         r#"
         INSERT INTO episodic_memories (
             mission_id, actor_name, category, sensitivity_level, domain,
@@ -398,8 +572,8 @@ async fn create_episodic_memory(
                   title, summary, root_cause, lessons_learned, tags, created_at
         "#,
     )
-    .bind(&req.mission_id)
-    .bind(&req.actor_name)
+    .bind(req.mission_id.as_deref().unwrap_or(&acl.mission_id))
+    .bind(req.actor_name.as_deref().unwrap_or(&acl.actor_id))
     .bind(category)
     .bind(sensitivity)
     .bind(domain)
@@ -408,27 +582,35 @@ async fn create_episodic_memory(
     .bind(&req.root_cause)
     .bind(&req.lessons_learned)
     .bind(tags)
-    .fetch_one(&state.db_pool)
-    .await
-    {
-        Ok(r) => (
-            StatusCode::CREATED,
-            Json(EpisodicMemory {
-                id: r.get("id"),
-                mission_id: r.get("mission_id"),
-                actor_name: r.get("actor_name"),
-                category: r.get("category"),
-                sensitivity_level: r.get("sensitivity_level"),
-                domain: r.get("domain"),
-                title: r.get("title"),
-                summary: r.get("summary"),
-                root_cause: r.get("root_cause"),
-                lessons_learned: r.get("lessons_learned"),
-                tags: r.get("tags"),
-                created_at: r.get("created_at"),
-            }),
-        )
-            .into_response(),
+    .fetch_one(&mut *tx)
+    .await;
+    let _ = tx.commit().await;
+
+    match result {
+        Ok(r) => {
+            let _ = state
+                .memory_audit_repo
+                .log_memory_event(&acl, "write", MemoryTier::Episodic, 1, None)
+                .await;
+            (
+                StatusCode::CREATED,
+                Json(EpisodicMemory {
+                    id: r.get("id"),
+                    mission_id: r.get("mission_id"),
+                    actor_name: r.get("actor_name"),
+                    category: r.get("category"),
+                    sensitivity_level: r.get("sensitivity_level"),
+                    domain: r.get("domain"),
+                    title: r.get("title"),
+                    summary: r.get("summary"),
+                    root_cause: r.get("root_cause"),
+                    lessons_learned: r.get("lessons_learned"),
+                    tags: r.get("tags"),
+                    created_at: r.get("created_at"),
+                }),
+            )
+                .into_response()
+        }
         Err(e) => {
             error!("Failed to create episodic memory: {}", e);
             (
@@ -442,15 +624,39 @@ async fn create_episodic_memory(
 
 async fn list_adrs(
     State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
     Query(q): Query<MemoryFilterQuery>,
 ) -> impl IntoResponse {
-    let max_sens = q.max_sensitivity.as_deref().unwrap_or("medium");
-    let allowed = crate::domain::acl::SensitivityRank::parse(max_sens)
-        .unwrap_or(crate::domain::acl::SensitivityRank::Low)
-        .allowed_sql_levels();
+    let requested_rank = q
+        .max_sensitivity
+        .as_deref()
+        .and_then(SensitivityRank::parse)
+        .unwrap_or(acl.max_sensitivity);
+    let effective_rank = requested_rank.min(acl.max_sensitivity);
+    let allowed = effective_rank.allowed_sql_levels();
     let lim = q.limit.unwrap_or(50).clamp(1, 200);
 
-    match sqlx::query(
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Failed to begin transaction: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = apply_rls_session(&mut tx, &acl).await {
+        error!("Failed to apply RLS session: {}", e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let result = sqlx::query(
         r#"
         SELECT id, adr_code, title, status, sensitivity_level, domain, context, decision,
                consequences, affected_services, decided_by, created_at, updated_at
@@ -463,9 +669,11 @@ async fn list_adrs(
     .bind(&allowed)
     .bind(q.domain.as_deref())
     .bind(lim)
-    .fetch_all(&state.db_pool)
-    .await
-    {
+    .fetch_all(&mut *tx)
+    .await;
+    let _ = tx.commit().await;
+
+    match result {
         Ok(rows) => {
             let items: Vec<ArchitecturalDecision> = rows
                 .into_iter()
@@ -485,6 +693,16 @@ async fn list_adrs(
                     updated_at: r.get("updated_at"),
                 })
                 .collect();
+            let _ = state
+                .memory_audit_repo
+                .log_memory_event(
+                    &acl,
+                    "read",
+                    MemoryTier::Decisional,
+                    items.len() as i32,
+                    None,
+                )
+                .await;
             Json(json!({ "decisions": items, "count": items.len() })).into_response()
         }
         Err(e) => {
@@ -500,6 +718,7 @@ async fn list_adrs(
 
 async fn upsert_adr(
     State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
     Json(req): Json<UpsertAdrRequest>,
 ) -> impl IntoResponse {
     let status = req.status.as_deref().unwrap_or("accepted");
@@ -515,11 +734,48 @@ async fn upsert_adr(
         )
             .into_response();
     }
+    if !acl.permits_sensitivity(sensitivity) {
+        let _ = state
+            .memory_audit_repo
+            .log_acl_denied(
+                &acl.tenant_id,
+                &acl.mission_id,
+                &acl.actor_id,
+                MemoryTier::Decisional,
+                "write sensitivity exceeds acl",
+            )
+            .await;
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Sensitivity exceeds authorized ACL", "action": "acl_denied" })),
+        )
+            .into_response();
+    }
 
     let domain = req.domain.as_deref().unwrap_or("architecture");
     let services = req.affected_services.unwrap_or_else(|| json!([]));
 
-    match sqlx::query(
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Failed to begin transaction: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = apply_rls_session(&mut tx, &acl).await {
+        error!("Failed to apply RLS session: {}", e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let result = sqlx::query(
         r#"
         INSERT INTO architectural_decisions (
             adr_code, title, status, sensitivity_level, domain,
@@ -550,29 +806,37 @@ async fn upsert_adr(
     .bind(&req.decision)
     .bind(&req.consequences)
     .bind(services)
-    .bind(&req.decided_by)
-    .fetch_one(&state.db_pool)
-    .await
-    {
-        Ok(r) => (
-            StatusCode::CREATED,
-            Json(ArchitecturalDecision {
-                id: r.get("id"),
-                adr_code: r.get("adr_code"),
-                title: r.get("title"),
-                status: r.get("status"),
-                sensitivity_level: r.get("sensitivity_level"),
-                domain: r.get("domain"),
-                context: r.get("context"),
-                decision: r.get("decision"),
-                consequences: r.get("consequences"),
-                affected_services: r.get("affected_services"),
-                decided_by: r.get("decided_by"),
-                created_at: r.get("created_at"),
-                updated_at: r.get("updated_at"),
-            }),
-        )
-            .into_response(),
+    .bind(req.decided_by.as_deref().unwrap_or(&acl.actor_id))
+    .fetch_one(&mut *tx)
+    .await;
+    let _ = tx.commit().await;
+
+    match result {
+        Ok(r) => {
+            let _ = state
+                .memory_audit_repo
+                .log_memory_event(&acl, "write", MemoryTier::Decisional, 1, None)
+                .await;
+            (
+                StatusCode::CREATED,
+                Json(ArchitecturalDecision {
+                    id: r.get("id"),
+                    adr_code: r.get("adr_code"),
+                    title: r.get("title"),
+                    status: r.get("status"),
+                    sensitivity_level: r.get("sensitivity_level"),
+                    domain: r.get("domain"),
+                    context: r.get("context"),
+                    decision: r.get("decision"),
+                    consequences: r.get("consequences"),
+                    affected_services: r.get("affected_services"),
+                    decided_by: r.get("decided_by"),
+                    created_at: r.get("created_at"),
+                    updated_at: r.get("updated_at"),
+                }),
+            )
+                .into_response()
+        }
         Err(e) => {
             error!("Failed to upsert ADR: {}", e);
             (
@@ -586,15 +850,39 @@ async fn upsert_adr(
 
 async fn list_org_context(
     State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
     Query(q): Query<MemoryFilterQuery>,
 ) -> impl IntoResponse {
-    let max_sens = q.max_sensitivity.as_deref().unwrap_or("medium");
-    let allowed = crate::domain::acl::SensitivityRank::parse(max_sens)
-        .unwrap_or(crate::domain::acl::SensitivityRank::Low)
-        .allowed_sql_levels();
+    let requested_rank = q
+        .max_sensitivity
+        .as_deref()
+        .and_then(SensitivityRank::parse)
+        .unwrap_or(acl.max_sensitivity);
+    let effective_rank = requested_rank.min(acl.max_sensitivity);
+    let allowed = effective_rank.allowed_sql_levels();
     let lim = q.limit.unwrap_or(50).clamp(1, 200);
 
-    match sqlx::query(
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Failed to begin transaction: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = apply_rls_session(&mut tx, &acl).await {
+        error!("Failed to apply RLS session: {}", e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let result = sqlx::query(
         r#"
         SELECT id, key, category, sensitivity_level, domain, title, content,
                metadata, updated_by, created_at, updated_at
@@ -607,9 +895,11 @@ async fn list_org_context(
     .bind(&allowed)
     .bind(q.domain.as_deref())
     .bind(lim)
-    .fetch_all(&state.db_pool)
-    .await
-    {
+    .fetch_all(&mut *tx)
+    .await;
+    let _ = tx.commit().await;
+
+    match result {
         Ok(rows) => {
             let items: Vec<OrgContextEntry> = rows
                 .into_iter()
@@ -627,6 +917,10 @@ async fn list_org_context(
                     updated_at: r.get("updated_at"),
                 })
                 .collect();
+            let _ = state
+                .memory_audit_repo
+                .log_memory_event(&acl, "read", MemoryTier::Semantic, items.len() as i32, None)
+                .await;
             Json(json!({ "org_context": items, "count": items.len() })).into_response()
         }
         Err(e) => {
@@ -642,6 +936,7 @@ async fn list_org_context(
 
 async fn upsert_org_context(
     State(state): State<AppState>,
+    Extension(acl): Extension<AclContext>,
     Json(req): Json<UpsertOrgContextRequest>,
 ) -> impl IntoResponse {
     let category = req.category.as_deref().unwrap_or("standard");
@@ -658,11 +953,48 @@ async fn upsert_org_context(
         )
             .into_response();
     }
+    if !acl.permits_sensitivity(sensitivity) {
+        let _ = state
+            .memory_audit_repo
+            .log_acl_denied(
+                &acl.tenant_id,
+                &acl.mission_id,
+                &acl.actor_id,
+                MemoryTier::Semantic,
+                "write sensitivity exceeds acl",
+            )
+            .await;
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Sensitivity exceeds authorized ACL", "action": "acl_denied" })),
+        )
+            .into_response();
+    }
 
     let domain = req.domain.as_deref().unwrap_or("organization");
     let metadata = req.metadata.unwrap_or_else(|| json!({}));
 
-    match sqlx::query(
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Failed to begin transaction: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = apply_rls_session(&mut tx, &acl).await {
+        error!("Failed to apply RLS session: {}", e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let result = sqlx::query(
         r#"
         INSERT INTO org_context (key, category, sensitivity_level, domain, title, content, metadata, updated_by)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -686,27 +1018,35 @@ async fn upsert_org_context(
     .bind(req.title.trim())
     .bind(req.content.trim())
     .bind(metadata)
-    .bind(&req.updated_by)
-    .fetch_one(&state.db_pool)
-    .await
-    {
-        Ok(r) => (
-            StatusCode::CREATED,
-            Json(OrgContextEntry {
-                id: r.get("id"),
-                key: r.get("key"),
-                category: r.get("category"),
-                sensitivity_level: r.get("sensitivity_level"),
-                domain: r.get("domain"),
-                title: r.get("title"),
-                content: r.get("content"),
-                metadata: r.get("metadata"),
-                updated_by: r.get("updated_by"),
-                created_at: r.get("created_at"),
-                updated_at: r.get("updated_at"),
-            }),
-        )
-            .into_response(),
+    .bind(req.updated_by.as_deref().unwrap_or(&acl.actor_id))
+    .fetch_one(&mut *tx)
+    .await;
+    let _ = tx.commit().await;
+
+    match result {
+        Ok(r) => {
+            let _ = state
+                .memory_audit_repo
+                .log_memory_event(&acl, "write", MemoryTier::Semantic, 1, None)
+                .await;
+            (
+                StatusCode::CREATED,
+                Json(OrgContextEntry {
+                    id: r.get("id"),
+                    key: r.get("key"),
+                    category: r.get("category"),
+                    sensitivity_level: r.get("sensitivity_level"),
+                    domain: r.get("domain"),
+                    title: r.get("title"),
+                    content: r.get("content"),
+                    metadata: r.get("metadata"),
+                    updated_by: r.get("updated_by"),
+                    created_at: r.get("created_at"),
+                    updated_at: r.get("updated_at"),
+                }),
+            )
+                .into_response()
+        }
         Err(e) => {
             error!("Failed to upsert org_context: {}", e);
             (

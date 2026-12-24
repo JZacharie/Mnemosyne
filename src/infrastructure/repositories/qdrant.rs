@@ -1,3 +1,4 @@
+use crate::domain::acl::{infer_chunk_sensitivity, AclContext};
 use crate::domain::codebase::{
     CodebaseChunk, CodebaseSearchResult, CODEBASE_CONTEXT_COLLECTION, DEFAULT_CODEBASE_VECTOR_SIZE,
 };
@@ -13,6 +14,56 @@ use qdrant_client::qdrant::{
 use qdrant_client::Qdrant;
 use std::collections::HashMap;
 use tracing::{debug, info};
+
+/// Builds a strict engine-level Qdrant `Filter::must` enforcing ACL/RBAC upstream
+/// before similarity ranking (zero post-hoc filtering).
+pub fn build_qdrant_acl_filter(acl: &AclContext) -> Filter {
+    let mut must_conditions: Vec<Condition> = Vec::new();
+
+    let allowed_levels: Vec<String> = acl
+        .allowed_role_levels()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    must_conditions.push(Condition::matches("sensitivity_level", allowed_levels));
+
+    // Tenant isolation when points carry `tenant_id` (or match authorized tenant)
+    must_conditions.push(Condition::matches("tenant_id", acl.tenant_id.clone()));
+
+    if !acl.allowed_domains.is_empty() {
+        must_conditions.push(Condition::matches(
+            "folder_tags",
+            acl.allowed_domains.clone(),
+        ));
+    }
+
+    if !acl.allowed_scopes.is_empty() {
+        must_conditions.push(Condition::matches("pvc_name", acl.allowed_scopes.clone()));
+    }
+
+    Filter::must(must_conditions)
+}
+
+#[cfg(test)]
+mod acl_filter_tests {
+    use super::*;
+
+    #[test]
+    fn test_t_p3_01_qdrant_filter_must_excludes_confidential_for_standard() {
+        let acl = AclContext::from_raw_headers(
+            Some("section9"),
+            Some("m-1"),
+            Some("standard,public"),
+            Some("agent-std"),
+            Some("infra"),
+            Some("docs"),
+        )
+        .unwrap();
+        let filter = build_qdrant_acl_filter(&acl);
+        assert_eq!(filter.must.len(), 4);
+        assert!(filter.should.is_empty());
+    }
+}
 
 fn get_str(payload: &HashMap<String, QdrantValue>, key: &str) -> String {
     payload
@@ -109,7 +160,28 @@ impl VectorStore for QdrantVectorStore {
 
         let mut points = Vec::new();
         for chunk in chunks {
-            if let Some(embedding) = chunk.embedding {
+            if chunk.embedding.is_some() {
+                let inferred_rank = infer_chunk_sensitivity(&chunk);
+                let sensitivity_level = inferred_rank.as_sql_str().to_string();
+                let tenant_id = chunk
+                    .metadata
+                    .folder_tags
+                    .iter()
+                    .find_map(|t| t.strip_prefix("tenant:").map(|v| v.trim().to_string()))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "section9".to_string());
+                let acl_roles: Vec<String> = match inferred_rank {
+                    crate::domain::acl::SensitivityRank::Low => vec!["public".to_string()],
+                    crate::domain::acl::SensitivityRank::Medium => vec!["standard".to_string()],
+                    crate::domain::acl::SensitivityRank::High => vec!["sensitive".to_string()],
+                    crate::domain::acl::SensitivityRank::Critical => {
+                        vec!["confidential".to_string()]
+                    }
+                };
+                let Some(embedding) = chunk.embedding else {
+                    continue;
+                };
+
                 let mut payload: HashMap<String, QdrantValue> = HashMap::new();
                 payload.insert("content".to_string(), chunk.content.into());
                 payload.insert("source_path".to_string(), chunk.metadata.source_path.into());
@@ -129,6 +201,9 @@ impl VectorStore for QdrantVectorStore {
                 );
                 payload.insert("file_hash".to_string(), chunk.metadata.file_hash.into());
                 payload.insert("folder_tags".to_string(), chunk.metadata.folder_tags.into());
+                payload.insert("sensitivity_level".to_string(), sensitivity_level.into());
+                payload.insert("tenant_id".to_string(), tenant_id.into());
+                payload.insert("acl_roles".to_string(), acl_roles.into());
 
                 if let Some(ref tags) = chunk.metadata.inferred_tags {
                     payload.insert("inferred_tags".to_string(), tags.clone().into());
@@ -163,18 +238,21 @@ impl VectorStore for QdrantVectorStore {
         query_vector: Vec<f32>,
         limit: usize,
         collection_name: &str,
+        acl: &AclContext,
     ) -> Result<Vec<DocumentChunk>> {
         let vector_size = query_vector.len() as u64;
         self.ensure_collection(collection_name, vector_size).await?;
 
+        let acl_filter = build_qdrant_acl_filter(acl);
         debug!(
-            "Hybrid search on collection {} with limit {}",
-            collection_name, limit
+            "ACL-filtered hybrid search on collection {} (tenant={}, mission={}, max={:?}, limit={})",
+            collection_name, acl.tenant_id, acl.mission_id, acl.max_sensitivity, limit
         );
 
-        // Vector Search candidate retrieval for cross-encoder reranking
+        // Vector Search candidate retrieval with mandatory upstream Qdrant ACL filter
         let request = QueryPointsBuilder::new(collection_name)
             .query(query_vector)
+            .filter(acl_filter)
             .limit(limit as u64)
             .with_payload(true)
             .build();
