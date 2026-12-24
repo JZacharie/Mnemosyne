@@ -5,4 +5,5 @@ pub mod entities;
 pub mod governance;
 pub mod outbox;
 pub mod ports;
+pub mod private_docs;
 pub mod talent;
