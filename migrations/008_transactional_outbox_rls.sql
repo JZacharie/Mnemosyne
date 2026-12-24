@@ -15,22 +15,10 @@ INSERT INTO tenants (tenant_id, display_name)
 VALUES ('section9', 'Section 9 — Agentic Software Factory')
 ON CONFLICT (tenant_id) DO NOTHING;
 
--- 2. Amaraki Mission Contracts (Governance Anchor)
-CREATE TABLE IF NOT EXISTS mission_contracts (
-    mission_id       TEXT PRIMARY KEY CHECK (length(trim(mission_id)) > 0),
-    tenant_id        TEXT NOT NULL DEFAULT 'section9' REFERENCES tenants(tenant_id),
-    agent_id         TEXT NOT NULL,
-    competency       TEXT NOT NULL,
-    sensitivity      TEXT NOT NULL DEFAULT 'standard'
-        CHECK (sensitivity IN ('public', 'standard', 'sensitive', 'confidential')),
-    acl_roles        TEXT[] NOT NULL DEFAULT ARRAY['standard', 'public'],
-    budget_cap_eur   NUMERIC(10,5) NOT NULL DEFAULT 0 CHECK (budget_cap_eur >= 0),
-    skills_manifest  JSONB NOT NULL DEFAULT '[]'::jsonb,
-    status           TEXT NOT NULL DEFAULT 'active'
-        CHECK (status IN ('active', 'completed', 'failed', 'cancelled')),
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    closed_at        TIMESTAMPTZ
-);
+-- 2. Extend Amaraki Mission Contracts (created in 006_talent_and_skills.sql) with Multi-Tenant & ACL columns
+ALTER TABLE mission_contracts
+    ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'section9' REFERENCES tenants(tenant_id),
+    ADD COLUMN IF NOT EXISTS acl_roles TEXT[] NOT NULL DEFAULT ARRAY['standard', 'public'];
 
 CREATE INDEX IF NOT EXISTS idx_mission_contracts_tenant_status
     ON mission_contracts (tenant_id, status, created_at DESC);
