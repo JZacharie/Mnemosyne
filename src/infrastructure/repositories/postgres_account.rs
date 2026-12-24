@@ -2,6 +2,7 @@ use crate::domain::entities::{AuditLog, PipelineRun, User};
 use crate::domain::ports::{AuditRepository, PipelineRepository, UserRepository};
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
@@ -231,13 +232,30 @@ impl PipelineRepository for PostgresAccountRepository {
         .fetch_one(&self.pool)
         .await?;
 
+        let indexed_files: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT file_path) FROM pipeline_runs WHERE status = 'COMPLETED'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        let last_import_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT COALESCE(
+                (SELECT MAX(COALESCE(completed_at, started_at)) FROM pipeline_runs WHERE status = 'COMPLETED'),
+                (SELECT MAX(started_at) FROM pipeline_runs)
+            )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
         Ok(serde_json::json!({
             "total_files": total,
             "completed_files": completed,
+            "indexed_files": indexed_files,
             "failed_files": failed,
             "in_progress_files": in_progress,
             "total_chunks": total_chunks.unwrap_or(0),
             "total_file_size_bytes": total_file_size.unwrap_or(0),
+            "last_import_at": last_import_at.map(|ts| ts.to_rfc3339()),
         }))
     }
 

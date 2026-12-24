@@ -608,3 +608,72 @@ header {
   color: var(--text-secondary);
 }
 
+/* Indexing stats bar (Search view) */
+.index-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-top: -1.75rem;
+  margin-bottom: 2.25rem;
+}
+
+.index-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.95rem;
+  border-radius: 999px;
+  background: var(--card-bg);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(12px);
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.index-stat-pill svg {
+  color: var(--accent-color);
+  flex-shrink: 0;
+}
+
+.index-stat-value {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* Pipeline KPI summary cards */
+.pipeline-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.pipeline-stat-card {
+  background: var(--card-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: 1rem;
+  padding: 1.1rem 1.25rem;
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.pipeline-stat-label {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.pipeline-stat-value {
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.pipeline-stat-date {
+  font-size: 1.05rem;
+}
+
