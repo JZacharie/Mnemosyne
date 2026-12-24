@@ -5,7 +5,7 @@ if (savedMnemosyneUrl && (savedMnemosyneUrl.includes('.local') || savedMnemosyne
 }
 
 const state = {
-  mnemosyneUrl: localStorage.getItem('mnemosyneUrl') || 'http://localhost:8080',
+  mnemosyneUrl: localStorage.getItem('mnemosyneUrl') || window.location.origin,
   ollamaUrl: localStorage.getItem('ollamaUrl') || 'http://192.168.0.58:11434',
   ollamaModel: localStorage.getItem('ollamaModel') || 'llama3.1:8b',
   results: []
