@@ -49,8 +49,63 @@ pipelineTabBtn.addEventListener('click', () => {
   searchTabBtn.classList.remove('active');
   searchPanel.style.display = 'none';
   pipelinePanel.style.display = 'block';
+  loadIndexingStats();
   loadPipelineRuns();
 });
+
+function formatCount(value) {
+  if (typeof value !== 'number' || Number.isNaN(value)) return '—';
+  return new Intl.NumberFormat('fr-FR').format(value);
+}
+
+function formatImportDate(isoString) {
+  if (!isoString) return 'Aucun import';
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return 'Date inconnue';
+  return date.toLocaleString('fr-FR', {
+    dateStyle: 'short',
+    timeStyle: 'short'
+  });
+}
+
+async function loadIndexingStats() {
+  const statsIndexedCount = document.getElementById('statsIndexedCount');
+  const statsLastImport = document.getElementById('statsLastImport');
+  const pipelineIndexedCount = document.getElementById('pipelineIndexedCount');
+  const pipelineLastImport = document.getElementById('pipelineLastImport');
+  const pipelineTotalChunks = document.getElementById('pipelineTotalChunks');
+  const pipelineIssuesCount = document.getElementById('pipelineIssuesCount');
+
+  try {
+    const response = await fetch(`${state.mnemosyneUrl}/api/indexing/stats`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    const indexing = data.indexing || {};
+
+    const indexedFiles = typeof indexing.indexed_files === 'number'
+      ? indexing.indexed_files
+      : indexing.completed_files;
+    const formattedFiles = formatCount(indexedFiles);
+    const formattedDate = formatImportDate(indexing.last_import_at);
+
+    if (statsIndexedCount) statsIndexedCount.textContent = formattedFiles;
+    if (statsLastImport) statsLastImport.textContent = formattedDate;
+    if (pipelineIndexedCount) pipelineIndexedCount.textContent = formattedFiles;
+    if (pipelineLastImport) pipelineLastImport.textContent = formattedDate;
+    if (pipelineTotalChunks) pipelineTotalChunks.textContent = formatCount(indexing.total_chunks);
+    if (pipelineIssuesCount) {
+      const inProgress = indexing.in_progress_files ?? 0;
+      const failed = indexing.failed_files ?? 0;
+      pipelineIssuesCount.textContent = `${formatCount(inProgress)} / ${formatCount(failed)}`;
+    }
+  } catch (err) {
+    console.warn('Unable to load indexing stats:', err);
+    if (statsIndexedCount) statsIndexedCount.textContent = 'Indisponible';
+    if (statsLastImport) statsLastImport.textContent = 'Indisponible';
+    if (pipelineIndexedCount) pipelineIndexedCount.textContent = 'Indisponible';
+    if (pipelineLastImport) pipelineLastImport.textContent = 'Indisponible';
+  }
+}
 
 // Search function
 async function performSearch(query) {
@@ -445,7 +500,10 @@ submitCorrectionBtn.addEventListener('click', async () => {
 });
 
 // Refresh Pipeline Button
-document.getElementById('refreshPipelineBtn').addEventListener('click', loadPipelineRuns);
+document.getElementById('refreshPipelineBtn').addEventListener('click', () => {
+  loadIndexingStats();
+  loadPipelineRuns();
+});
 
 async function synthesizeResults() {
   if (state.results.length === 0) return;
@@ -534,5 +592,9 @@ saveSettingsBtn.addEventListener('click', () => {
   localStorage.setItem('ollamaModel', state.ollamaModel);
   
   settingsModal.style.display = 'none';
+  loadIndexingStats();
   alert('Settings saved!');
 });
+
+// Initial load of indexing statistics
+loadIndexingStats();

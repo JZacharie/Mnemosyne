@@ -37,6 +37,19 @@
             <input type="text" id="searchBar" class="search-bar" placeholder="Search all your enterprise documents..." autofocus>
         </div>
 
+        <div id="indexStatsBar" class="index-stats-bar" aria-live="polite">
+            <div class="index-stat-pill">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+                <span class="index-stat-label">Fichiers indexés :</span>
+                <strong id="statsIndexedCount" class="index-stat-value">—</strong>
+            </div>
+            <div class="index-stat-pill">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+                <span class="index-stat-label">Dernier import :</span>
+                <strong id="statsLastImport" class="index-stat-value">—</strong>
+            </div>
+        </div>
+
         <div id="resultsList" class="results-container">
             <div style="text-align: center; color: var(--text-secondary); margin-top: 4rem;">
                 Type a query above to explore your knowledge base.
@@ -52,6 +65,25 @@
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"></path></svg>
                 Refresh
             </button>
+        </div>
+
+        <div id="pipelineStatsGrid" class="pipeline-stats-grid">
+            <div class="pipeline-stat-card">
+                <span class="pipeline-stat-label">Fichiers indexés</span>
+                <span id="pipelineIndexedCount" class="pipeline-stat-value">—</span>
+            </div>
+            <div class="pipeline-stat-card">
+                <span class="pipeline-stat-label">Dernier import</span>
+                <span id="pipelineLastImport" class="pipeline-stat-value pipeline-stat-date">—</span>
+            </div>
+            <div class="pipeline-stat-card">
+                <span class="pipeline-stat-label">Chunks générés</span>
+                <span id="pipelineTotalChunks" class="pipeline-stat-value">—</span>
+            </div>
+            <div class="pipeline-stat-card">
+                <span class="pipeline-stat-label">En cours / Échecs</span>
+                <span id="pipelineIssuesCount" class="pipeline-stat-value">—</span>
+            </div>
         </div>
 
         <div class="pipeline-card">
