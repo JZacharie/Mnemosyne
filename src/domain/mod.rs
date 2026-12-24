@@ -1,6 +1,7 @@
 pub mod acl;
 pub mod aidlc;
 pub mod bitemporal_graph;
+pub mod coala_memory;
 pub mod codebase;
 pub mod entities;
 pub mod governance;
