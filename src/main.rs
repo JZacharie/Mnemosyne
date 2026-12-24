@@ -17,10 +17,14 @@ use mnemosyne::application::use_cases::indexing::IndexingUseCase;
 use mnemosyne::application::use_cases::retrieval::RetrievalUseCase;
 use mnemosyne::infrastructure::embedding::tei::TEIService;
 use mnemosyne::infrastructure::repositories::file_scanner::LocalFileScanner;
+use mnemosyne::infrastructure::repositories::memgraph::MemgraphRepository;
 use mnemosyne::infrastructure::repositories::postgres_account::PostgresAccountRepository;
 use mnemosyne::infrastructure::repositories::postgres_aidlc::PostgresAidlcRepository;
 use mnemosyne::infrastructure::repositories::postgres_governance::PostgresGovernanceRepository;
+use mnemosyne::infrastructure::repositories::postgres_memory_audit::PostgresMemoryAuditRepository;
 use mnemosyne::infrastructure::repositories::qdrant::QdrantVectorStore;
+use mnemosyne::infrastructure::repositories::redis_cache::AclPartitionedCache;
+use mnemosyne::interfaces::http::acl_middleware::require_acl_middleware;
 use mnemosyne::interfaces::http::aidlc_handlers::aidlc_routes;
 use mnemosyne::interfaces::http::auth_handlers::login_handler;
 use mnemosyne::interfaces::http::codebase_handlers::codebase_routes;
@@ -203,6 +207,10 @@ async fn main() -> anyhow::Result<()> {
         embedding_service.clone(),
     ));
 
+    let memory_audit_repo = Arc::new(PostgresMemoryAuditRepository::new(pool.clone()));
+    let graph_repo = Arc::new(MemgraphRepository::from_env());
+    let cache_repo = Arc::new(AclPartitionedCache::new());
+
     let state = AppState {
         auth_use_case,
         retrieval_use_case,
@@ -214,11 +222,21 @@ async fn main() -> anyhow::Result<()> {
         collection_name: args.collection_name.clone(),
         db_pool: pool.clone(),
         vector_store: vector_store.clone(),
+        memory_audit_repo,
+        graph_repo,
+        cache_repo,
         ollama_url: args.ollama_url,
         nfs_paths: args.paths.clone(),
     };
 
     // Build Axum router
+    let search_route = Router::new()
+        .route("/api/search", post(search_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_acl_middleware,
+        ));
+
     let app = Router::new()
         .route("/health", axum::routing::get(health_handler))
         .route(
@@ -226,7 +244,7 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::get(indexing_stats_handler),
         )
         .route("/api/auth/login", post(login_handler))
-        .route("/api/search", post(search_handler))
+        .merge(search_route)
         .route("/api/generate", post(ollama_generate_proxy_handler))
         .route("/api/pipeline/runs", axum::routing::get(list_runs_handler))
         .route(
@@ -243,7 +261,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(aidlc_routes())
         .merge(codebase_routes())
         .merge(talent_routes())
-        .merge(memory_routes())
+        .merge(memory_routes(state.clone()))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

@@ -109,7 +109,11 @@ impl RlsSessionContext {
         let cleaned: Vec<String> = acl_roles
             .into_iter()
             .map(|r| r.trim().to_ascii_lowercase())
-            .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .filter(|r| {
+                !r.is_empty()
+                    && r.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
             .collect();
         if cleaned.is_empty() {
             return Err("acl_roles must contain at least one valid role".into());
@@ -130,7 +134,12 @@ impl RlsSessionContext {
         let mut sorted = self.acl_roles.clone();
         sorted.sort();
         sorted.dedup();
-        format!("s9:rag:cache:{}:{}:{}", self.tenant_id, sorted.join("+"), query_hash)
+        format!(
+            "s9:rag:cache:{}:{}:{}",
+            self.tenant_id,
+            sorted.join("+"),
+            query_hash
+        )
     }
 }
 
@@ -174,14 +183,20 @@ mod tests {
         assert!(RlsSessionContext::new("", vec!["standard".into()]).is_err());
         assert!(RlsSessionContext::new("section9", vec![]).is_err());
 
-        let std_ctx = RlsSessionContext::new("section9", vec!["Standard".into(), "public".into()]).unwrap();
-        let conf_ctx = RlsSessionContext::new("section9", vec!["confidential".into(), "standard".into()]).unwrap();
+        let std_ctx =
+            RlsSessionContext::new("section9", vec!["Standard".into(), "public".into()]).unwrap();
+        let conf_ctx =
+            RlsSessionContext::new("section9", vec!["confidential".into(), "standard".into()])
+                .unwrap();
 
         assert_eq!(std_ctx.acl_roles_csv(), "standard,public");
         assert_ne!(
             std_ctx.redis_cache_key("q123"),
             conf_ctx.redis_cache_key("q123")
         );
-        assert_eq!(std_ctx.redis_cache_key("q123"), "s9:rag:cache:section9:public+standard:q123");
+        assert_eq!(
+            std_ctx.redis_cache_key("q123"),
+            "s9:rag:cache:section9:public+standard:q123"
+        );
     }
 }

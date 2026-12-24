@@ -21,21 +21,34 @@ class T(unittest.TestCase):
     def test_summary(self):
         s = mb.summarize([{"latency_ms": 10, "recall": 1, "tokens": 4},
                           {"latency_ms": 30, "recall": 0, "tokens": 8}])
-        self.assertEqual((s["recall"], s["p50_ms"], s["tokens_avg"]), (0.5, 20.0, 6.0))
+        self.assertEqual((s["recall"], s["p50_ms"], s["p95_ms"], s["tokens_avg"]), (0.5, 20.0, 30.0, 6.0))
         self.assertEqual(mb.summarize([])["queries"], 0)
 
-    def test_run_sends_limit_in_payload(self):
+    def test_run_sends_limit_and_acl_headers(self):
         captured = []
+        captured_headers = []
 
         def fake_urlopen(req, timeout=30):
             captured.append(json.loads(req.data.decode()))
+            captured_headers.append({k.lower(): v for k, v in req.header_items()})
             return io.BytesIO(json.dumps({"results": ["qdrant"]}).encode())
 
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             rows = mb.run("http://localhost:8080", [{"query": "test", "expected": ["qdrant"]}], 20)
 
         self.assertEqual(captured, [{"query": "test", "limit": 20}])
+        self.assertEqual(captured_headers[0]["x-s9-tenant-id"], "section9")
+        self.assertEqual(captured_headers[0]["x-s9-acl-roles"], "standard,public")
+        self.assertIn("x-s9-mission-id", captured_headers[0])
         self.assertEqual(rows[0]["recall"], 1.0)
+
+    def test_verify_acl_isolation(self):
+        def fake_urlopen(req, timeout=30):
+            return io.BytesIO(json.dumps({"results": [{"content": "public guide"}]}).encode())
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = mb.verify_acl_isolation("http://localhost:8080", "secret", "TOP-SECRET")
+        self.assertTrue(res["isolated"])
 
 
 if __name__ == "__main__":
