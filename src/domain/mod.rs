@@ -3,6 +3,7 @@ pub mod aidlc;
 pub mod codebase;
 pub mod entities;
 pub mod governance;
+pub mod hybrid_rag;
 pub mod outbox;
 pub mod ports;
 pub mod private_docs;

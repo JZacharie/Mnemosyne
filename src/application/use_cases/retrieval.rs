@@ -1,5 +1,6 @@
 use crate::domain::acl::AclContext;
 use crate::domain::entities::DocumentChunk;
+use crate::domain::hybrid_rag::{rank_bm25, reciprocal_rank_fusion, DEFAULT_RRF_K};
 use crate::domain::ports::{EmbeddingService, RerankingService, VectorStore};
 use anyhow::Result;
 use std::sync::Arc;
@@ -67,18 +68,22 @@ impl RetrievalUseCase {
             return Ok(vec![]);
         }
 
+        // Hybrid Dense + Sparse BM25 fusion via Reciprocal Rank Fusion (RRF, k=60) before local reranking (#93)
+        let bm25_ranked = rank_bm25(query, &results);
+        let fused = reciprocal_rank_fusion(&[results, bm25_ranked], DEFAULT_RRF_K);
+
         let reranked = match self
             .reranking_service
-            .rerank(query, results.clone(), effective_limit)
+            .rerank(query, fused.clone(), effective_limit)
             .await
         {
             Ok(reranked_docs) => reranked_docs,
             Err(e) => {
                 warn!(
-                    "Reranker unavailable ({}), falling back to top-{} ACL-filtered results",
+                    "Reranker unavailable ({}), falling back to top-{} ACL-filtered RRF results",
                     e, effective_limit
                 );
-                results.into_iter().take(effective_limit).collect()
+                fused.into_iter().take(effective_limit).collect()
             }
         };
 
