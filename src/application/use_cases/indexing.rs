@@ -79,8 +79,10 @@ impl IndexingUseCase {
                         return;
                     }
 
-                    if let Ok(Some(existing)) =
-                        this.pipeline_repo.get_run_by_file_path(&file_path).await
+                    if let Ok(Some(existing)) = this
+                        .pipeline_repo
+                        .get_run_summary_by_file_path(&file_path)
+                        .await
                     {
                         if existing.status == "COMPLETED"
                             && existing.file_size == current_size as i64
@@ -153,9 +155,15 @@ impl IndexingUseCase {
         let metadata = std::fs::metadata(file_path);
         let file_size = metadata.map(|m| m.len() as i64).unwrap_or(0);
 
-        let run_id = match self.pipeline_repo.get_run_by_file_path(file_path).await {
-            Ok(Some(existing)) => existing.id,
-            _ => Uuid::new_v4(),
+        let existing_summary = self
+            .pipeline_repo
+            .get_run_summary_by_file_path(file_path)
+            .await
+            .ok()
+            .flatten();
+        let (run_id, is_existing) = match existing_summary {
+            Some(existing) => (existing.id, true),
+            None => (Uuid::new_v4(), false),
         };
 
         let parameters = serde_json::json!({
@@ -180,7 +188,7 @@ impl IndexingUseCase {
             parameters: Some(parameters),
         };
 
-        if let Ok(Some(_)) = self.pipeline_repo.get_run(run_id).await {
+        if is_existing {
             let _ = self.pipeline_repo.update_run(run.clone()).await;
         } else {
             let _ = self.pipeline_repo.create_run(run.clone()).await;
@@ -245,7 +253,22 @@ impl IndexingUseCase {
         run.current_step = "CHUNKING".to_string();
         let _ = self.pipeline_repo.update_run(run.clone()).await;
 
-        let chunks = split_text(&doc.content, chunk_size, chunk_overlap);
+        let chunks: Vec<String> = split_text(&doc.content, chunk_size, chunk_overlap)
+            .into_iter()
+            .filter(|c| !c.trim().is_empty())
+            .collect();
+
+        if chunks.is_empty() {
+            info!(
+                "No non-empty text chunks extracted for {}, skipping TEI embedding",
+                file_path
+            );
+            run.chunks_count = Some(0);
+            run.chunks = Some(serde_json::json!([]));
+            let _ = self.pipeline_repo.update_run(run.clone()).await;
+            return Ok(());
+        }
+
         let enriched_chunks =
             enrich_chunks_with_context(&chunks, &doc.metadata.file_name, &doc_context);
 
@@ -480,7 +503,9 @@ fn split_text(text: &str, chunk_size: usize, chunk_overlap: usize) -> Vec<String
             } else {
                 if !current_doc.is_empty() {
                     let chunk_str = current_doc.join(separator);
-                    chunks.push(chunk_str);
+                    if !chunk_str.trim().is_empty() {
+                        chunks.push(chunk_str);
+                    }
 
                     // Rebuild current_doc with overlap elements
                     let mut overlap_doc = Vec::new();
@@ -584,6 +609,24 @@ mod tests {
     fn test_split_text_whitespace_only() {
         let chunks = split_text("   \n  \n   ", 10, 0);
         assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn test_split_text_long_blank_lines_produces_no_empty_chunks() {
+        let text = format!(
+            "{}\n\nActual content\n\n{}",
+            "\n\n".repeat(40),
+            "   \n".repeat(30)
+        );
+        let chunks = split_text(&text, 20, 0);
+        assert!(!chunks.is_empty());
+        for chunk in &chunks {
+            assert!(
+                !chunk.trim().is_empty(),
+                "Expected no whitespace-only chunk, got: {:?}",
+                chunk
+            );
+        }
     }
 
     #[test]
