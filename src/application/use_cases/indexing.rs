@@ -1,4 +1,4 @@
-use crate::domain::entities::{Document, DocumentChunk, PipelineRun};
+use crate::domain::entities::{Document, DocumentChunk, PipelineRun, PipelineRunSummary};
 use crate::domain::ports::{
     EmbeddingService, FileScanner, LLMService, PipelineRepository, VectorStore,
 };
@@ -7,7 +7,7 @@ use chrono::Utc;
 use futures::StreamExt;
 use serde::Deserialize;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 const EMBEDDING_BATCH_SIZE: usize = 32;
@@ -84,10 +84,7 @@ impl IndexingUseCase {
                         .get_run_summary_by_file_path(&file_path)
                         .await
                     {
-                        if existing.status == "COMPLETED"
-                            && existing.file_size == current_size as i64
-                            && existing.chunks_count.unwrap_or(0) > 0
-                        {
+                        if should_skip_existing_run(&existing, current_size) {
                             skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             return;
                         }
@@ -189,9 +186,11 @@ impl IndexingUseCase {
         };
 
         if is_existing {
-            let _ = self.pipeline_repo.update_run(run.clone()).await;
-        } else {
-            let _ = self.pipeline_repo.create_run(run.clone()).await;
+            if let Err(e) = self.pipeline_repo.update_run(run.clone()).await {
+                warn!("Failed to update pipeline_run {} (start): {}", run.id, e);
+            }
+        } else if let Err(e) = self.pipeline_repo.create_run(run.clone()).await {
+            warn!("Failed to create pipeline_run {}: {}", run.id, e);
         }
 
         let result = self
@@ -210,7 +209,12 @@ impl IndexingUseCase {
                 run.status = "COMPLETED".to_string();
                 run.current_step = "COMPLETE".to_string();
                 run.completed_at = Some(Utc::now());
-                let _ = self.pipeline_repo.update_run(run).await;
+                if let Err(e) = self.pipeline_repo.update_run(run).await {
+                    warn!(
+                        "Failed to persist COMPLETED pipeline_run for {}: {}",
+                        file_path, e
+                    );
+                }
                 Ok(())
             }
             Err(e) => {
@@ -219,7 +223,12 @@ impl IndexingUseCase {
                 run.status = "FAILED".to_string();
                 run.error_message = Some(err_str);
                 run.completed_at = Some(Utc::now());
-                let _ = self.pipeline_repo.update_run(run).await;
+                if let Err(db_err) = self.pipeline_repo.update_run(run).await {
+                    warn!(
+                        "Failed to persist FAILED pipeline_run for {}: {}",
+                        file_path, db_err
+                    );
+                }
                 Err(e)
             }
         }
@@ -235,6 +244,7 @@ impl IndexingUseCase {
         run: &mut PipelineRun,
     ) -> Result<()> {
         let mut doc = self.extract_content(file_path, custom_text, run).await?;
+        doc.content = sanitize_extracted_text(&doc.content);
         let llm_enabled = std::env::var("ENABLE_LLM_ENRICHMENT")
             .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
@@ -251,7 +261,12 @@ impl IndexingUseCase {
 
         run.extracted_text = Some(doc.content.clone());
         run.current_step = "CHUNKING".to_string();
-        let _ = self.pipeline_repo.update_run(run.clone()).await;
+        if let Err(e) = self.pipeline_repo.update_run(run.clone()).await {
+            warn!(
+                "Failed to update pipeline_run (CHUNKING) for {}: {}",
+                file_path, e
+            );
+        }
 
         let chunks: Vec<String> = split_text(&doc.content, chunk_size, chunk_overlap)
             .into_iter()
@@ -265,7 +280,12 @@ impl IndexingUseCase {
             );
             run.chunks_count = Some(0);
             run.chunks = Some(serde_json::json!([]));
-            let _ = self.pipeline_repo.update_run(run.clone()).await;
+            if let Err(e) = self.pipeline_repo.update_run(run.clone()).await {
+                warn!(
+                    "Failed to update pipeline_run (0 chunks) for {}: {}",
+                    file_path, e
+                );
+            }
             return Ok(());
         }
 
@@ -275,12 +295,22 @@ impl IndexingUseCase {
         run.chunks_count = Some(chunks.len() as i32);
         run.chunks = Some(serde_json::to_value(&chunks).unwrap_or(serde_json::Value::Null));
         run.current_step = "EMBEDDING".to_string();
-        let _ = self.pipeline_repo.update_run(run.clone()).await;
+        if let Err(e) = self.pipeline_repo.update_run(run.clone()).await {
+            warn!(
+                "Failed to update pipeline_run (EMBEDDING) for {}: {}",
+                file_path, e
+            );
+        }
 
         let embeddings = self.generate_embeddings_batched(&enriched_chunks).await?;
 
         run.current_step = "STORING".to_string();
-        let _ = self.pipeline_repo.update_run(run.clone()).await;
+        if let Err(e) = self.pipeline_repo.update_run(run.clone()).await {
+            warn!(
+                "Failed to update pipeline_run (STORING) for {}: {}",
+                file_path, e
+            );
+        }
 
         let doc_chunks: Vec<DocumentChunk> = enriched_chunks
             .into_iter()
@@ -376,6 +406,22 @@ impl IndexingUseCase {
         }
         Ok(embeddings)
     }
+}
+
+/// Strips NUL (`\0`) characters which PostgreSQL `TEXT`/`JSONB` reject.
+fn sanitize_extracted_text(text: &str) -> String {
+    if text.contains('\0') {
+        text.replace('\0', "")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Returns true when an existing `pipeline_runs` row already covers the current file size.
+fn should_skip_existing_run(existing: &PipelineRunSummary, current_size: u64) -> bool {
+    existing.status == "COMPLETED"
+        && existing.file_size == current_size as i64
+        && existing.chunks_count.is_some()
 }
 
 fn resolve_indexing_root(path: &str) -> String {
@@ -797,5 +843,31 @@ mod tests {
     #[test]
     fn test_safe_truncate_empty() {
         assert_eq!(safe_truncate("", 10), "");
+    }
+
+    #[test]
+    fn test_sanitize_extracted_text_strips_nul_bytes() {
+        assert_eq!(sanitize_extracted_text("hello\0world\0!"), "helloworld!");
+        assert_eq!(sanitize_extracted_text("clean text"), "clean text");
+    }
+
+    #[test]
+    fn test_should_skip_existing_run_handles_zero_chunk_completed_files() {
+        let summary = PipelineRunSummary {
+            id: Uuid::new_v4(),
+            file_path: "/mnt/xpool/empty.txt".to_string(),
+            file_size: 12,
+            status: "COMPLETED".to_string(),
+            chunks_count: Some(0),
+        };
+        assert!(should_skip_existing_run(&summary, 12));
+        assert!(!should_skip_existing_run(&summary, 13));
+
+        let in_progress = PipelineRunSummary {
+            status: "IN_PROGRESS".to_string(),
+            chunks_count: None,
+            ..summary
+        };
+        assert!(!should_skip_existing_run(&in_progress, 12));
     }
 }
