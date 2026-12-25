@@ -77,3 +77,13 @@ pub struct PipelineRun {
     pub completed_at: Option<DateTime<Utc>>,
     pub parameters: Option<serde_json::Value>,
 }
+
+/// Lightweight projection of `pipeline_runs` excluding heavy `extracted_text` and `chunks` columns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineRunSummary {
+    pub id: Uuid,
+    pub file_path: String,
+    pub file_size: i64,
+    pub status: String,
+    pub chunks_count: Option<i32>,
+}

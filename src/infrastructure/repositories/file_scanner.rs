@@ -106,7 +106,7 @@ impl FileScanner for LocalFileScanner {
             .map(|e| e.eq_ignore_ascii_case("pdf"))
             .unwrap_or(false);
         let content = if is_pdf {
-            extract_pdf_text(file_path).await
+            extract_pdf_text(file_path, &file_bytes).await
         } else {
             String::from_utf8_lossy(&file_bytes).to_string()
         };
@@ -154,7 +154,7 @@ impl FileScanner for LocalFileScanner {
     }
 }
 
-async fn extract_pdf_text(file_path: &str) -> String {
+async fn extract_pdf_text(file_path: &str, file_bytes: &[u8]) -> String {
     let fp = file_path.to_string();
     let handle = tokio::task::spawn_blocking(move || -> Result<String, pdf_oxide::Error> {
         let doc = pdf_oxide::PdfDocument::open(&fp)?;
@@ -168,25 +168,164 @@ async fn extract_pdf_text(file_path: &str) -> String {
         Ok(full_text)
     });
 
-    match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
-        Ok(Ok(Ok(text))) if !text.trim().is_empty() => text,
-        Ok(Ok(Ok(_))) => {
-            format!(
-                "[OCR PENDING] Empty or image-based PDF detected: {}",
-                file_path
-            )
+    let fallback_reason =
+        match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
+            Ok(Ok(Ok(text))) if !text.trim().is_empty() => return text,
+            Ok(Ok(Ok(_))) => {
+                tracing::info!(
+                    "pdf_oxide returned empty text for {}, attempting Docling OCR fallback",
+                    file_path
+                );
+                "empty"
+            }
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(
+                    "Failed to extract PDF {} via pdf_oxide ({}), attempting Docling OCR fallback",
+                    file_path,
+                    e
+                );
+                "error"
+            }
+            Ok(Err(e)) => {
+                tracing::error!("Blocking task panicked for {}: {}", file_path, e);
+                "panic"
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "PDF extraction timed out for {}, attempting Docling OCR fallback",
+                    file_path
+                );
+                "timeout"
+            }
+        };
+
+    if let Ok(docling_url) = std::env::var("DOCLING_URL") {
+        let trimmed_url = docling_url.trim().trim_end_matches('/');
+        if !trimmed_url.is_empty() {
+            match extract_pdf_via_docling(trimmed_url, file_path, file_bytes).await {
+                Ok(ocr_text) if !ocr_text.trim().is_empty() => {
+                    tracing::info!(
+                        "Docling OCR succeeded for {} ({} chars)",
+                        file_path,
+                        ocr_text.len()
+                    );
+                    return ocr_text;
+                }
+                Ok(_) => {
+                    tracing::warn!("Docling OCR returned empty text for {}", file_path);
+                }
+                Err(e) => {
+                    tracing::warn!("Docling OCR fallback failed for {}: {}", file_path, e);
+                }
+            }
         }
-        Ok(Ok(Err(e))) => {
-            tracing::warn!("Failed to extract PDF {}: {}", file_path, e);
-            format!("[ERROR] PDF extraction failed: {}", file_path)
+    }
+
+    match fallback_reason {
+        "empty" => format!(
+            "[OCR PENDING] Empty or image-based PDF detected: {}",
+            file_path
+        ),
+        "timeout" => format!("[TIMEOUT] PDF extraction too slow: {}", file_path),
+        "panic" => format!("[ERROR] PDF extraction panicked: {}", file_path),
+        _ => format!("[ERROR] PDF extraction failed: {}", file_path),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DoclingConvertResponse {
+    document: Option<DoclingDocument>,
+}
+
+#[derive(serde::Deserialize)]
+struct DoclingDocument {
+    md_content: Option<String>,
+    text_content: Option<String>,
+}
+
+fn parse_docling_response(body: &str) -> Option<String> {
+    let parsed: DoclingConvertResponse = serde_json::from_str(body).ok()?;
+    let doc = parsed.document?;
+    if let Some(md) = doc.md_content {
+        if !md.trim().is_empty() {
+            return Some(md);
         }
-        Ok(Err(e)) => {
-            tracing::error!("Blocking task panicked for {}: {}", file_path, e);
-            format!("[ERROR] PDF extraction panicked: {}", file_path)
+    }
+    if let Some(text) = doc.text_content {
+        if !text.trim().is_empty() {
+            return Some(text);
         }
-        Err(_) => {
-            tracing::warn!("PDF extraction timed out for {}", file_path);
-            format!("[TIMEOUT] PDF extraction too slow: {}", file_path)
-        }
+    }
+    None
+}
+
+async fn extract_pdf_via_docling(
+    docling_url: &str,
+    file_path: &str,
+    file_bytes: &[u8],
+) -> Result<String> {
+    let timeout_secs: u64 = std::env::var("DOCLING_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(180);
+
+    let file_name = std::path::Path::new(file_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.pdf")
+        .to_string();
+
+    let part = reqwest::multipart::Part::bytes(file_bytes.to_vec())
+        .file_name(file_name)
+        .mime_str("application/pdf")?;
+
+    let form = reqwest::multipart::Form::new()
+        .part("files", part)
+        .text("to_formats", "md")
+        .text("do_ocr", "true");
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()?;
+
+    let endpoint = format!("{}/v1/convert/file", docling_url);
+    let response = client.post(&endpoint).multipart(form).send().await?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let err_body = response.text().await.unwrap_or_default();
+        anyhow::bail!("Docling HTTP {}: {}", status, err_body);
+    }
+
+    let body = response.text().await?;
+    Ok(parse_docling_response(&body).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_docling_response_prefers_md_content() {
+        let json = r###"{"status":"success","document":{"md_content":"## Hello\nOCR text","text_content":"fallback"}}"###;
+        assert_eq!(
+            parse_docling_response(json).as_deref(),
+            Some("## Hello\nOCR text")
+        );
+    }
+
+    #[test]
+    fn parse_docling_response_falls_back_to_text_content() {
+        let json = r#"{"status":"success","document":{"md_content":"   ","text_content":"Plain OCR text"}}"#;
+        assert_eq!(
+            parse_docling_response(json).as_deref(),
+            Some("Plain OCR text")
+        );
+    }
+
+    #[test]
+    fn parse_docling_response_returns_none_when_empty() {
+        let json = r#"{"status":"success","document":{"md_content":"","text_content":"  \n "}}"#;
+        assert!(parse_docling_response(json).is_none());
     }
 }

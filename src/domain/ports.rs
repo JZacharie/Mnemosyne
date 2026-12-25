@@ -4,7 +4,9 @@ use crate::domain::aidlc::{
     CreateUnitRequest, CreateWorkflowRequest, UpdateUnitRequest, UpdateWorkflowRequest,
 };
 use crate::domain::codebase::{CodebaseChunk, CodebaseSearchResult};
-use crate::domain::entities::{AuditLog, Document, DocumentChunk, PipelineRun, User};
+use crate::domain::entities::{
+    AuditLog, Document, DocumentChunk, PipelineRun, PipelineRunSummary, User,
+};
 use crate::domain::governance::{
     BusinessRule, CapabilitySearchResult, CreateDecisionRequest, CreateRuleRequest,
     DecisionTransitionError, EvolutionDecision, FunctionalCapability, OperationalActor,
@@ -115,6 +117,10 @@ pub trait PipelineRepository: Send + Sync {
     async fn update_run(&self, run: PipelineRun) -> Result<()>;
     async fn get_run(&self, id: Uuid) -> Result<Option<PipelineRun>>;
     async fn get_run_by_file_path(&self, file_path: &str) -> Result<Option<PipelineRun>>;
+    async fn get_run_summary_by_file_path(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<PipelineRunSummary>>;
     async fn list_runs(&self) -> Result<Vec<PipelineRun>>;
     async fn get_indexing_stats(&self) -> Result<Value>;
     async fn log_search(

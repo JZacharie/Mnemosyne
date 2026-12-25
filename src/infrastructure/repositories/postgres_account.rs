@@ -1,4 +1,4 @@
-use crate::domain::entities::{AuditLog, PipelineRun, User};
+use crate::domain::entities::{AuditLog, PipelineRun, PipelineRunSummary, User};
 use crate::domain::ports::{AuditRepository, PipelineRepository, UserRepository};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -180,13 +180,34 @@ impl PipelineRepository for PostgresAccountRepository {
     async fn get_run_by_file_path(&self, file_path: &str) -> Result<Option<PipelineRun>> {
         let row = sqlx::query(
             "SELECT id, file_path, file_name, file_size, status, current_step, ocr_status, error_message, chunks_count, extracted_text, chunks, started_at, completed_at, parameters 
-             FROM pipeline_runs WHERE file_path = $1"
+             FROM pipeline_runs WHERE file_path = $1 ORDER BY started_at DESC LIMIT 1"
         )
         .bind(file_path)
         .fetch_optional(&self.pool)
         .await?;
 
         Ok(row.as_ref().map(row_to_run))
+    }
+
+    async fn get_run_summary_by_file_path(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<PipelineRunSummary>> {
+        let row = sqlx::query(
+            "SELECT id, file_path, file_size, status, chunks_count
+             FROM pipeline_runs WHERE file_path = $1 ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(file_path)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| PipelineRunSummary {
+            id: r.get("id"),
+            file_path: r.get("file_path"),
+            file_size: r.get("file_size"),
+            status: r.get("status"),
+            chunks_count: r.get("chunks_count"),
+        }))
     }
 
     async fn list_runs(&self) -> Result<Vec<PipelineRun>> {
